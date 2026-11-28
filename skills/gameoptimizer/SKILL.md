@@ -17,7 +17,10 @@ commands through the CLI: `npx -y github:laaielichter/godotwright-gameoptimizer 
    `optimizer_compare {run: "<fix>"}`. Pass `reimport: true` to the bench after `textures` or `lods`.
 4. Verdict "improvement, picture unchanged": keep it and commit. "regression": `optimizer_undo`. "the picture
    changed": look at the screenshots in `shots`, then keep, tune (`pixels`, `load_radius`, `far_radius`) or undo.
-5. For findings without a fix, call `optimizer_explain {topic: "<finding id>"}` and change the code or content
+5. To undo explicitly, call `optimizer_undo {project, id?: number}`. Omit `id` to undo the latest
+   journal entry. A supplied ID must be a positive integer that exists in the journal; invalid
+   or unknown IDs return errors.
+6. For findings without a fix, call `optimizer_explain {topic: "<finding id>"}` and change the code or content
    yourself. Re-run the audit: the finding should be gone.
 
 ## Worlds built from code, and games that are a .pck
