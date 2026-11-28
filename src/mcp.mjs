@@ -3,7 +3,8 @@
 import { createInterface } from "node:readline";
 import { TOOLS, toolByName, validateEnumArgs } from "./tools.mjs";
 import { OptimizerError } from "./project.mjs";
-import { VERSION } from "./cli.mjs";
+import { VERSION } from "./version.mjs";
+import { RESOURCES, readResource, PROMPTS, getPrompt } from "./mcp-extras.mjs";
 
 const INSTRUCTIONS = `Performance optimizer for Godot 4 games. Loop: optimizer_audit (findings and a plan, no Godot needed) -> optimizer_bench label "baseline" -> one optimizer_fix at a time in the plan's order -> optimizer_bench with a new label -> optimizer_compare. Keep a fix when the verdict is an improvement with the picture unchanged; optimizer_undo it when it is a regression. optimizer_explain says why a finding costs performance. Every fix is journaled and reversible; dry_run shows what would change.`;
 
@@ -13,7 +14,7 @@ export async function handle(msg) {
   const fail = (code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
   switch (method) {
     case "initialize":
-      return reply({ protocolVersion: params?.protocolVersion ?? "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "godotwright-gameoptimizer", title: "Godotwright Game Optimizer", version: VERSION }, instructions: INSTRUCTIONS });
+      return reply({ protocolVersion: params?.protocolVersion ?? "2025-06-18", capabilities: { tools: { listChanged: false }, resources: { listChanged: false, subscribe: false }, prompts: { listChanged: false } }, serverInfo: { name: "godotwright-gameoptimizer", title: "Godotwright Game Optimizer", version: VERSION }, instructions: INSTRUCTIONS });
     case "notifications/initialized":
     case "notifications/cancelled":
       return null;
@@ -36,9 +37,21 @@ export async function handle(msg) {
       }
     }
     case "resources/list":
-      return reply({ resources: [] });
+      return reply({ resources: RESOURCES.map(({ uri, name, title, description, mimeType }) => ({ uri, name, ...(title ? { title } : {}), ...(description ? { description } : {}), mimeType: mimeType ?? "text/markdown" })) });
+    case "resources/templates/list":
+      return reply({ resourceTemplates: [] });
+    case "resources/read": {
+      const r = readResource(params?.uri);
+      if (!r) return fail(-32002, `Resource not found: ${params?.uri}`);
+      return reply({ contents: [{ uri: params.uri, mimeType: r.mimeType ?? "text/markdown", text: r.text }] });
+    }
     case "prompts/list":
-      return reply({ prompts: [] });
+      return reply({ prompts: PROMPTS.map(({ name, title, description, arguments: args }) => ({ name, ...(title ? { title } : {}), ...(description ? { description } : {}), ...(args ? { arguments: args } : {}) })) });
+    case "prompts/get": {
+      const p = getPrompt(params?.name, params?.arguments ?? {});
+      if (!p) return fail(-32602, `Unknown prompt: ${params?.name}`);
+      return reply(p);
+    }
     default:
       return id === undefined ? null : fail(-32601, `Method not found: ${method}`);
   }

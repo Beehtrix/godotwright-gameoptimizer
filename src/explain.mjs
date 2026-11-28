@@ -1,4 +1,11 @@
 // Explanations an agent can ask for: what a finding means in Godot, how the fix works, what to check after.
+import { EXPLAIN as AUDIO } from "./analyze/audio.mjs";
+import { EXPLAIN as MATERIALS } from "./analyze/materials.mjs";
+import { EXPLAIN as ENVIRONMENT } from "./analyze/environment.mjs";
+import { EXPLAIN as CANVAS } from "./analyze/canvas.mjs";
+import { EXPLAIN as PHYSICS } from "./analyze/physics.mjs";
+import { EXPLAIN as LOADTIME } from "./analyze/loadtime.mjs";
+import { EXPLAIN as TARGETS } from "./analyze/targets.mjs";
 export const EXPLAIN = {
   workflow: {
     title: "The loop: audit, baseline, fix, measure, keep or undo",
@@ -82,3 +89,6 @@ export const EXPLAIN = {
     check: "optimizer_bench headless shows process_ms and physics_ms without the GPU in the way.",
   },
 };
+
+// The rule families keep their topics next to their rules.
+Object.assign(EXPLAIN, AUDIO, MATERIALS, ENVIRONMENT, CANVAS, PHYSICS, LOADTIME, TARGETS);

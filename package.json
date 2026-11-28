@@ -25,7 +25,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/core.test.mjs test/optimizer.test.mjs test/godot.test.mjs"
+    "test": "node test/run.mjs"
   },
   "repository": {
     "type": "git",

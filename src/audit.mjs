@@ -8,6 +8,18 @@ import { analyzeSettings } from "./analyze/settings.mjs";
 import { analyzeScripts } from "./analyze/scripts.mjs";
 import { analyzeShaders } from "./analyze/shaders.mjs";
 import { modelsWithoutLods } from "./fix/settings.mjs";
+import { loadConfig, applyIgnores } from "./config.mjs";
+import { analyze as analyzeAudio } from "./analyze/audio.mjs";
+import { analyze as analyzeMaterials } from "./analyze/materials.mjs";
+import { analyze as analyzeEnvironment } from "./analyze/environment.mjs";
+import { analyze as analyzeCanvas } from "./analyze/canvas.mjs";
+import { analyze as analyzePhysics } from "./analyze/physics.mjs";
+import { analyze as analyzeLoadTime } from "./analyze/loadtime.mjs";
+import { analyze as analyzeTargets } from "./analyze/targets.mjs";
+
+/** Rule families that see the whole project: each gets (project, ctx) and returns findings. */
+const FAMILIES = [analyzeAudio, analyzeMaterials, analyzeEnvironment, analyzeCanvas, analyzePhysics, analyzeLoadTime, analyzeTargets];
+export const TARGETS = ["desktop", "mobile", "web", "steamdeck", "vr"];
 
 const SEVERITY = { high: 0, medium: 1, low: 2, info: 3 };
 
@@ -34,15 +46,19 @@ export function audit(root, options = {}) {
   const started = Date.now();
   const project = root instanceof Project ? root : new Project(root);
   const world = new World(project);
+  const config = loadConfig(project);
+  const target = options.target ?? config.target ?? "desktop";
   const scenes = worldScenes(project, world, options);
   const findings = [];
   const sceneReports = [];
+  const flats = [];
   let is3d = false;
   let openWorld = false;
   let manyBodies = false;
   for (const s of scenes) {
     const flat = world.flatten(s);
     const summary = summarize(flat);
+    flats.push({ scene: s, flat, summary });
     if (summary.meshInstances + summary.multimeshes + summary.lights === 0) continue;
     is3d = true;
     const map = buildCostMap(flat.objects, { cellSize: options.cellSize, viewDistance: options.viewDistance });
@@ -64,22 +80,28 @@ export function audit(root, options = {}) {
   findings.push(...scripts.findings);
   if (!openWorld && scripts.findings.some((f) => f.id === "script/mesh-node-per-object" || f.id === "script/mesh-built-on-main-thread")) openWorld = true; // a world built from code
   const hasQualityKit = project.exists("addons/gameoptimizer/go_quality.gd");
-  findings.push(...analyzeSettings(project, { is3d, openWorld, manyBodies, hasQualityKit }));
+  findings.push(...analyzeSettings(project, { is3d, openWorld, manyBodies, hasQualityKit, target }));
   findings.push(...analyzeShaders(project));
+  const ctx = { is3d, openWorld, manyBodies, hasQualityKit, target, config, world, scenes: flats };
+  for (const family of FAMILIES) findings.push(...family(project, ctx));
   if (is3d && !hasQualityKit) {
     findings.push({ id: "runtime/no-quality-tiers", severity: "medium", category: "settings", title: "No scalable quality settings", detail: "One fixed set of render settings fits one class of GPU. The runtime kit adds quality tiers (low to cinematic) that change resolution scale, upscaler, shadows, GI and effects at run time, an adaptive governor that holds the frame rate, a streaming node, a time-sliced spawn queue and a shader prewarmer.", fix: { fix: "install" }, risk: "safe" });
   }
+  const kept = applyIgnores(findings, config);
+  const list = [...kept.findings];
+  findings.splice(0, findings.length, ...list);
   findings.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity]);
   findings.forEach((f, i) => (f.n = i + 1));
   const counts = { high: 0, medium: 0, low: 0, info: 0 };
   for (const f of findings) counts[f.severity]++;
   return {
-    project: { root: project.root, name: project.name, renderer: project.renderer, engine: project.engineVersion, main_scene: project.mainScene, files: project.files.length, scripts: scripts.scripts },
+    project: { root: project.root, name: project.name, renderer: project.renderer, engine: project.engineVersion, main_scene: project.mainScene, files: project.files.length, scripts: scripts.scripts, target },
     scenes: sceneReports,
     textures: { count: tex.inventory.length, vram_mb: Math.round(tex.vramBytes / 1048576) },
     counts,
     score: score(counts),
     findings,
+    ...(kept.ignored.length ? { ignored: kept.ignored } : {}),
     plan: plan(findings),
     ms: Date.now() - started,
   };
@@ -89,12 +111,13 @@ function score(c) {
   return Math.max(0, 100 - c.high * 12 - c.medium * 5 - c.low * 2);
 }
 
-const ORDER = ["install", "policy", "settings", "textures", "lods", "lights", "ranges", "instancing", "partition"];
+const ORDER = ["install", "policy", "settings", "textures", "audio", "lods", "lights", "ranges", "instancing", "partition"];
 const STEP = {
   install: { title: "Install the runtime kit (quality tiers, governor, streamer, spawn queue, prewarm, probe)", risk: "safe" },
   policy: { title: "Culling rules for nodes that scripts create at run time (GOWorldPolicy)", risk: "visual-safe" },
   settings: { title: "Write the recommended project settings", risk: "safe" },
   textures: { title: "VRAM-compress and mipmap the textures used in 3D, then re-import", risk: "reimport" },
+  audio: { title: "Compress long WAV imports (music and ambience), then re-import", risk: "reimport" },
   lods: { title: "Turn on mesh LODs and shadow meshes for imported models, then re-import", risk: "reimport" },
   lights: { title: "Give omni and spot lights a distance fade", risk: "visual-safe" },
   ranges: { title: "Give small objects a visibility range sized from their own box; stop tiny ones casting shadows", risk: "visual-safe" },

@@ -1,11 +1,12 @@
 // Command line: every tool as a command, JSON out with --json, readable text otherwise.
 import { TOOLS, toolByName, FIXES, validateEnumArgs } from "./tools.mjs";
 import { OptimizerError } from "./project.mjs";
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
 
-export const VERSION = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8")).version;
+import { VERSION } from "./version.mjs";
+export { VERSION };
+
+const EXTRA = TOOLS.filter((t) => t.cli?.command);
+const EXTRA_HELP = EXTRA.map((t) => `  ${`${t.cli.command} ${(t.cli.positional ?? ["project"]).map((p) => (t.inputSchema.required ?? []).includes(p) ? `<${p}>` : `[${p}]`).join(" ")}`.padEnd(29)}${t.cli.summary ?? t.title}\n`).join("");
 
 const HELP = `gameoptimizer ${VERSION}: the performance optimizer for Godot 4 games, built for coding agents
 
@@ -22,7 +23,7 @@ Usage: gameoptimizer <command> [project] [options]
   import [project]             import assets (works without a GPU)
   explain <topic>              why a finding costs performance and how the fix works
   demo <dir>                   write the heavy open-world demo project
-  mcp                          start the MCP server on stdio (for Claude Code, Codex, Gemini CLI, Cursor, ...)
+${EXTRA_HELP}  mcp                          start the MCP server on stdio (for Claude Code, Codex, Gemini CLI, Cursor, ...)
   tools                        list the MCP tools with their input schemas as JSON
 
 Options are the tool's inputs: --scene world/world.tscn --dry-run --cell-size 64 --label baseline --tier high ...
@@ -32,6 +33,10 @@ Options are the tool's inputs: --scene world/world.tscn --dry-run --cell-size 64
 
 const COMMANDS = { census: "optimizer_census", audit: "optimizer_audit", costmap: "optimizer_costmap", textures: "optimizer_textures", fix: "optimizer_fix", undo: "optimizer_undo", bench: "optimizer_bench", compare: "optimizer_compare", import: "optimizer_import", explain: "optimizer_explain", demo: "optimizer_demo" };
 const POSITIONAL = { fix: ["fix", "project"], undo: ["id", "project"], compare: ["run", "project"], explain: ["topic"], demo: ["dir"] };
+for (const t of EXTRA) {
+  COMMANDS[t.cli.command] = t.name;
+  if (t.cli.positional) POSITIONAL[t.cli.command] = t.cli.positional;
+}
 
 function parseArgs(argv, tool, command) {
   const props = tool.inputSchema.properties ?? {};
@@ -68,7 +73,8 @@ function parseArgs(argv, tool, command) {
 
 const sev = { high: "HIGH  ", medium: "MEDIUM", low: "LOW   ", info: "INFO  " };
 
-function text(command, r) {
+function text(command, r, tool) {
+  if (typeof tool?.text === "function") return tool.text(r);
   const L = [];
   if (command === "audit") {
     L.push(`${r.project.name || r.project.root}  (Godot ${r.project.engine ?? "?"}, ${r.project.renderer}, ${r.project.files} files, ${r.project.scripts} scripts)`);
@@ -152,7 +158,8 @@ export async function main(argv) {
     for (const req of tool.inputSchema.required ?? []) if (args[req] === undefined) throw new OptimizerError(`${command} needs <${req}>.`, HELP.split("\n").find((l) => l.trim().startsWith(command)) ?? "");
     validateEnumArgs(tool, args);
     const result = await tool.handler(args);
-    process.stdout.write((json ? JSON.stringify(result, null, 2) : text(command, result)) + "\n");
+    process.stdout.write((json ? JSON.stringify(result, null, 2) : text(command, result, tool)) + "\n");
+    if (typeof tool.exitCode === "function") return tool.exitCode(result);
     if (command === "compare" && result.performance === "worse") return 1;
     return 0;
   } catch (e) {

@@ -1,7 +1,7 @@
 // The tools: one definition each, used by both the MCP server and the CLI. Every tool takes a JSON object and
 // returns a JSON object; nothing prints.
 import { Project, OptimizerError } from "./project.mjs";
-import { audit, worldScenes } from "./audit.mjs";
+import { audit, worldScenes, TARGETS } from "./audit.mjs";
 import { World, summarize } from "./world.mjs";
 import { buildCostMap, routeFromCostMap, renderCostMap, validateCellSize } from "./costmap.mjs";
 import { Transaction, undo, journalEntries } from "./journal.mjs";
@@ -9,6 +9,8 @@ import { fixSettings, fixTextures, fixLods } from "./fix/settings.mjs";
 import { fixLights, fixRanges, fixInstancing } from "./fix/scene.mjs";
 import { fixPartition } from "./fix/partition.mjs";
 import { fixInstall, fixPolicy } from "./fix/install.mjs";
+import { fixAudio } from "./fix/audio.mjs";
+import { EXTRA_TOOLS } from "./tools/index.mjs";
 import { census } from "./census.mjs";
 import { bench, compare, importProject, findGodot } from "./bench.mjs";
 import { textureInventory } from "./analyze/textures.mjs";
@@ -17,6 +19,7 @@ import { EXPLAIN } from "./explain.mjs";
 
 const projectProp = { type: "string", description: "Folder of the Godot project (the one with project.godot), or any path inside it. Default: the current folder." };
 const sceneProp = { type: "string", description: "Scene to work on, as a res:// or project-relative path. Default: the main scene, or the largest world scene." };
+const targetProp = { type: "string", enum: TARGETS, description: "Hardware the game ships on: desktop (default), mobile, web, steamdeck or vr. Rules and recommended settings follow it. Default: `target` in gameoptimizer.json, else desktop." };
 
 function pickScene(project, scene) {
   if (scene) {
@@ -40,15 +43,16 @@ const FIXES = {
   install: { run: (p, tx) => fixInstall(p, tx), needsScene: false, summary: "Installs addons/gameoptimizer (quality tiers, governor, streamer, spawn queue, prewarm, probe) and its autoloads." },
   policy: { run: (p, tx, a) => fixPolicy(p, tx, { pixels: a.pixels ?? 6 }), needsScene: false, summary: "Culling rules for nodes that scripts create at run time (GOWorldPolicy)." },
   settings: {
-    run: (p, tx) => {
-      const a = audit(p, {});
-      const ctx = { is3d: true, openWorld: a.scenes.some((s) => s.summary.extent && Math.max(s.summary.extent[0], s.summary.extent[2]) >= 500), manyBodies: a.scenes.some((s) => s.summary.bodies >= 200) };
+    run: (p, tx, args) => {
+      const a = audit(p, { target: args?.target });
+      const ctx = { is3d: true, target: a.project.target, openWorld: a.scenes.some((s) => s.summary.extent && Math.max(s.summary.extent[0], s.summary.extent[2]) >= 500), manyBodies: a.scenes.some((s) => s.summary.bodies >= 200) };
       return fixSettings(p, tx, ctx);
     },
     needsScene: false,
     summary: "Writes the recommended project settings.",
   },
   textures: { run: (p, tx, a) => fixTextures(p, tx, { sizeLimit: a.size_limit ?? 0 }), needsScene: false, summary: "VRAM compression and mipmaps for textures used in 3D (edits .import files; re-import after)." },
+  audio: { run: (p, tx, a) => fixAudio(p, tx, { minSeconds: a.min_seconds }), needsScene: false, summary: "Compresses long WAV imports (music, ambience) in their .import files; re-import after." },
   lods: { run: (p, tx) => fixLods(p, tx), needsScene: false, summary: "Turns on LOD and shadow-mesh generation for imported models." },
   lights: { run: (p, tx, a) => fixLights(p, tx, { scene: a.scene, paraboloid: !!a.paraboloid }), needsScene: true, summary: "Distance fade for omni and spot lights." },
   ranges: { run: (p, tx, a) => fixRanges(p, tx, { scene: a.scene, pixels: a.pixels ?? 6, shadows: a.shadows !== false, fade: !!a.fade }), needsScene: true, summary: "Visibility ranges from each object's size; tiny objects stop casting shadows." },
@@ -88,12 +92,13 @@ export const TOOLS = [
         cell_size: { type: "number", description: "Cell size in metres. Default: chosen from the size of the world." },
         detail: { type: "string", enum: ["brief", "full"], description: "brief (default): findings with up to 3 pieces of evidence each. full: all evidence." },
         min_severity: { type: "string", enum: ["high", "medium", "low", "info"], description: "Leave out findings below this severity." },
+        target: targetProp,
       },
     },
     annotations: { readOnlyHint: true },
     handler(a) {
       validateCellSize(a.cell_size);
-      const r = audit(a.project ?? ".", { scene: a.scene, cellSize: a.cell_size });
+      const r = audit(a.project ?? ".", { scene: a.scene, cellSize: a.cell_size, target: a.target });
       const order = ["high", "medium", "low", "info"];
       const min = order.indexOf(a.min_severity ?? "info");
       r.findings = r.findings.filter((f) => order.indexOf(f.severity) <= min);
@@ -142,7 +147,7 @@ export const TOOLS = [
     name: "optimizer_fix",
     title: "Apply one optimization",
     description:
-      "Applies one fix and records it in a journal so optimizer_undo can take it back. Fixes: install (runtime kit: quality tiers, adaptive governor, streamer, spawn queue, shader prewarm), policy (for worlds built from code: every mesh and light that enters the tree at run time gets a visibility range from its size, no shadow when tiny, a distance fade), settings (project settings), textures (VRAM compression and mipmaps for 3D textures), lods (mesh LODs for imported models), lights (distance fade), ranges (visibility ranges sized from each object, tiny shadow casters off), instancing (repeated meshes into one MultiMesh per world cell), partition (world scene into streamed chunks; needs install). Use dry_run first to see what would change. Order: as optimizer_audit's plan lists them; measure with optimizer_bench before and after.",
+      "Applies one fix and records it in a journal so optimizer_undo can take it back. Fixes: install (runtime kit: quality tiers, adaptive governor, streamer, spawn queue, shader prewarm), policy (for worlds built from code: every mesh and light that enters the tree at run time gets a visibility range from its size, no shadow when tiny, a distance fade), settings (project settings), textures (VRAM compression and mipmaps for 3D textures), lods (mesh LODs for imported models), audio (compressed imports for long WAV files), lights (distance fade), ranges (visibility ranges sized from each object, tiny shadow casters off), instancing (repeated meshes into one MultiMesh per world cell), partition (world scene into streamed chunks; needs install). Use dry_run first to see what would change. Order: as optimizer_audit's plan lists them; measure with optimizer_bench before and after.",
     inputSchema: {
       type: "object",
       required: ["fix"],
@@ -164,6 +169,8 @@ export const TOOLS = [
         fade: { type: "boolean", description: "ranges: fade objects out over the margin instead of a hysteresis switch (costs a transparent pass while fading)." },
         paraboloid: { type: "boolean", description: "lights: switch small shadowed omni lights to dual-paraboloid shadows (2 passes instead of 6; slightly softer)." },
         size_limit: { type: "number", description: "textures: also cap texture size at this many pixels." },
+        min_seconds: { type: "number", description: "audio: compress WAV files at least this long (default 10 s)." },
+        target: { ...targetProp, description: "settings: the hardware the recommended settings are for (desktop default, mobile, web, steamdeck, vr)." },
       },
     },
     handler(a) {
@@ -355,6 +362,8 @@ export const TOOLS = [
     },
   },
 ];
+
+TOOLS.push(...EXTRA_TOOLS);
 
 export const toolByName = new Map(TOOLS.map((t) => [t.name, t]));
 export { FIXES };
