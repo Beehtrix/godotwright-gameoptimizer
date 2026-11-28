@@ -19,7 +19,7 @@ import { analyze as analyzeTargets } from "./analyze/targets.mjs";
 
 /** Rule families that see the whole project: each gets (project, ctx) and returns findings. */
 const FAMILIES = [analyzeAudio, analyzeMaterials, analyzeEnvironment, analyzeCanvas, analyzePhysics, analyzeLoadTime, analyzeTargets];
-export const TARGETS = ["desktop", "mobile", "web", "steamdeck", "vr"];
+export { TARGETS } from "./config.mjs";
 
 const SEVERITY = { high: 0, medium: 1, low: 2, info: 3 };
 
