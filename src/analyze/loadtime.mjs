@@ -1,7 +1,7 @@
 // Load-time rules: what the game loads before its first frame (the main scene and the autoloads, with everything
-// they pull in through ext_resource and preload), autoloads that hold heavy content for the whole run, and files
-// that nothing refers to but an export still packs.
-import { buildDeps, reach, chainOf, loadBytes, findUnused, RESOURCE_EXT } from "../deps.mjs";
+// they pull in through ext_resource and preload), autoloads that hold heavy content for the whole run, files that
+// nothing refers to but an export still packs, and files the game loads that an export preset leaves out.
+import { buildDeps, reach, chainOf, loadBytes, findUnused, missingFromExport, RESOURCE_EXT } from "../deps.mjs";
 import { textureInventory } from "./textures.mjs";
 
 const MB = 1048576;
@@ -81,6 +81,61 @@ const byFolder = (list) => {
   return [...m.values()].sort((a, b) => b.bytes - a.bytes);
 };
 
+/** A list of paths with every folder that holds three or more of them written once, as "folder/" + `tail`. */
+function compact(paths, tail) {
+  // Folders and patterns stay as they are; a file at the top level has no folder to stand for it.
+  const dirOf = (f) => (/[*/]$/.test(f) || !f.includes("/") ? null : f.slice(0, f.lastIndexOf("/") + 1));
+  const count = new Map();
+  for (const f of paths) if (dirOf(f)) count.set(dirOf(f), (count.get(dirOf(f)) ?? 0) + 1);
+  return [...new Set(paths.map((f) => (count.get(dirOf(f)) >= 3 ? dirOf(f) + tail : f)))];
+}
+
+/** load/missing-from-export: one entry per file (or folder) with the presets that miss it, and what to add to each. */
+function missingFinding(lost, graph) {
+  const byKey = new Map();
+  for (const m of lost) {
+    const key = m.file ?? m.folder;
+    if (!byKey.has(key)) byKey.set(key, { ...m, presets: [] });
+    byKey.get(key).presets.push(m.preset);
+  }
+  // Engine-loaded files first, then in the order they were found: what shipped code loads before what those need.
+  const rank = (x) => (x.via === "main scene" ? 0 : x.via === "autoload" ? 1 : x.via.startsWith("project setting") ? 2 : 3);
+  const items = [...byKey.values()].sort((a, b) => rank(a) - rank(b) || b.presets.length - a.presets.length);
+  const presets = graph.presets.map((p) => {
+    const mine = lost.filter((m) => m.preset === p.name);
+    if (!mine.length) return null;
+    // Picking a file brings its ext_resource dependencies; include_filter adds the matching files only.
+    const selected = p.filter === "scenes" || p.filter === "resources";
+    const pickable = (m) => selected && m.file && !/text file/.test(m.why) && !/exclude_filter/.test(m.why);
+    const pick = compact(mine.filter(pickable).map((m) => m.file), "");
+    const patterns = compact(mine.filter((m) => !pickable(m) && !/exclude_filter/.test(m.why)).map((m) => (m.folder ? `${m.folder}*` : m.file)), "*");
+    const include = patterns.length ? [p.includeText, ...patterns].filter(Boolean).join(", ") : null;
+    const unexclude = compact(mine.filter((m) => /exclude_filter/.test(m.why)).map((m) => m.file ?? m.folder), "");
+    return { name: p.name, mode: p.filter, missing: mine.length, ...(pick.length ? { pick } : {}), ...(include ? { include_filter: include } : {}), ...(unexclude.length ? { exclude_filter_drops: unexclude } : {}) };
+  }).filter(Boolean);
+  const names = presets.map((p) => `"${p.name}"`);
+  return {
+    id: "load/missing-from-export",
+    severity: "high",
+    category: "build",
+    title: `${items.length} ${items.length === 1 ? "file the game loads is" : "files the game loads are"} left out of export preset${names.length === 1 ? "" : "s"} ${names.join(", ")}`,
+    detail:
+      `The editor reads res:// from disk, so these load there; an exported game reads only its pack, and there they fail: load() returns null, change_scene_to_file() returns ERR_CANT_OPEN, a preload() of a missing file stops its script from compiling, and a missing main scene stops the game at start. In "Export selected scenes" and "Export selected resources" (export_filter "scenes" or "resources") Godot packs the picked files (in scenes mode only those that are scenes) and every autoload, each with the dependencies the editor recorded for it: the [ext_resource] lines of scenes and resources, and what an imported asset's imported copy refers to. Scripts record no dependencies (GDScript's get_dependencies returns an empty list, 4.3 to master) and shaders none, so preload(), extends "path", class_name uses and #include are not followed, nor load(), change_scene_to_file() or a path in a string or built at run time. Files named by project settings (main scene, theme, translations, bus layout, default environment) are not added either; only the icon, the boot splash image, *.ico and *.icns are. include_filter adds the files it matches without their dependencies, exclude_filter removes files in every mode, and text files (txt, md, cfg, ini, log, yml, yaml, toml, xml) are packed in no mode unless include_filter names them. Pick the files in the preset (Export > Resources), which brings their dependencies, add the rest to include_filter (metric.presets has the line for each preset), or export all resources.`,
+    evidence: items.slice(0, 12).map((x) => ({
+      ...(x.file ? { file: x.file } : { folder: x.folder, files: x.files }),
+      presets: x.presets,
+      from: x.line ? `${x.from}:${x.line}` : x.from,
+      ...(x.code ? { code: x.code } : {}),
+      via: x.via,
+      why: x.why,
+    })),
+    metric: { files: items.length, presets },
+    fix: null,
+    gain: "the exported game finds every file it loads",
+    risk: "safe",
+  };
+}
+
 export function analyze(project, ctx = {}) {
   const out = [];
   const graph = buildDeps(project);
@@ -124,6 +179,9 @@ export function analyze(project, ctx = {}) {
     });
   }
 
+  const lost = missingFromExport(project, graph);
+  if (lost.length) out.push(missingFinding(lost, graph));
+
   // Without a main scene nothing would be reached from it, and the list would be the whole project.
   const u = graph.mainScene ? findUnused(project, graph) : { unused: [], broad: [], honoured: [] };
   const shipped = u.unused.filter((x) => x.shipped);
@@ -150,8 +208,8 @@ export const EXPLAIN = {
   "load-time": {
     title: "Load time: what loads before the first frame",
     findings: ["load/"],
-    text: "Godot creates the autoloads, then loads the main scene, on the main thread before it draws the first frame. A scene loads with everything its [ext_resource] lines name, recursively, and a script loads with every preload() and extends path in it; load() and change_scene_to_file() only load when the code runs. So the startup closure is the main scene and the autoloads followed through ext_resource, preload, extends, shader #include and what an asset's import pulls in. Its size on disk (the imported copies in .godot when the project has been imported) and its file count predict the wait behind the boot splash; textures in it also fill VRAM before anything shows. The fix is structural: a light main scene (menu or loading screen) that requests the world with ResourceLoader.load_threaded_request, shows progress from load_threaded_get_status and changes to it with load_threaded_get; world streaming (partition + GOStreamer) for open worlds; GOSpawnQueue.instantiate_async for heavy scenes during play. An autoload should hold paths, not preloaded resources: whatever it references stays in memory until the game quits.",
-    check: "optimizer_audit again: the load/ findings name the files and the chain that pulls each in. Measure the real start with optimizer_bench (the first frames) before and after.",
+    text: "Godot creates the autoloads, then loads the main scene, on the main thread before it draws the first frame. A scene loads with everything its [ext_resource] lines name, recursively, and a script loads with every preload() and extends path in it; load() and change_scene_to_file() only load when the code runs. So the startup closure is the main scene and the autoloads followed through ext_resource, preload, extends, shader #include and what an asset's import pulls in. Its size on disk (the imported copies in .godot when the project has been imported) and its file count predict the wait behind the boot splash; textures in it also fill VRAM before anything shows. The fix is structural: a light main scene (menu or loading screen) that requests the world with ResourceLoader.load_threaded_request, shows progress from load_threaded_get_status and changes to it with load_threaded_get; world streaming (partition + GOStreamer) for open worlds; GOSpawnQueue.instantiate_async for heavy scenes during play. An autoload should hold paths, not preloaded resources: whatever it references stays in memory until the game quits. load/missing-from-export is the other side of it: an export preset in \"selected scenes\" or \"selected resources\" mode packs the picked files and the autoloads with their [ext_resource] dependencies only (scripts and shaders record none, so preload, extends, class_name, #include, load() and paths in strings are not followed, nor the main scene or files named by project settings), include_filter adds matching files without their dependencies, exclude_filter removes files in every mode, and text files (txt, cfg, ini, yml, xml, ...) are never packed unless include_filter names them. Such a file loads in the editor and is missing in the exported game.",
+    check: "optimizer_audit again: the load/ findings name the files and the chain that pulls each in, or for missing-from-export the preset, the file and the line that loads it (metric.presets has the files to pick and the include_filter line per preset). Measure the real start with optimizer_bench (the first frames) before and after.",
   },
   "unused-assets": {
     title: "Files nothing refers to",

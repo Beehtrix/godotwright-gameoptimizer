@@ -117,6 +117,7 @@ export function exportPresets(project) {
       include: split(s.get("include_filter")).map(wildcard),
       exclude: split(s.get("exclude_filter")).map(wildcard),
       excludeText: typeof s.get("exclude_filter") === "string" ? s.get("exclude_filter") : "",
+      includeText: typeof s.get("include_filter") === "string" ? s.get("include_filter") : "",
       customized: custom && typeof custom === "object" && !custom.$ ? custom : {},
     });
   }
@@ -518,9 +519,10 @@ export function buildDeps(project) {
 
 /**
  * Files reached from `starts`: a Map of file -> {from, kind} (null for a start). `strong` follows only what loads
- * together with its file (the closure of a scene); otherwise every edge and every kept folder is followed.
+ * together with its file (the closure of a scene); otherwise every edge and every kept folder is followed. `skip`
+ * is a set of edge kinds to leave out.
  */
-export function reach(graph, starts, { strong = false } = {}) {
+export function reach(graph, starts, { strong = false, skip = null } = {}) {
   const parent = new Map();
   const queue = [];
   const visit = (f, from, kind) => {
@@ -531,7 +533,7 @@ export function reach(graph, starts, { strong = false } = {}) {
   for (const s of starts) visit(s, null);
   for (let i = 0; i < queue.length; i++) {
     const f = queue[i];
-    for (const e of graph.out.get(f) ?? []) if (!strong || STRONG.has(e.kind)) visit(e.to, f, e.kind);
+    for (const e of graph.out.get(f) ?? []) if ((!strong || STRONG.has(e.kind)) && !skip?.has(e.kind)) visit(e.to, f, e.kind);
     if (!strong) for (const d of graph.dynamicByFile.get(f) ?? []) for (const g of graph.underPrefix(d.prefix)) visit(g, f, "dynamic");
   }
   return parent;
@@ -604,4 +606,189 @@ export function findUnused(project, graph = buildDeps(project)) {
   const honoured = graph.dynamicPrefixes.filter((d) => d.root || reached.has(d.from));
   const broad = graph.broad.filter((b) => reached.has(b.from));
   return { unused, reached, checked, notExported, companionFiles, orphanCompanions: graph.orphanCompanions, addons, honoured, broad };
+}
+
+// ---- what an export preset packs -------------------------------------------------------------------------------
+
+/**
+ * Extensions the editor lists as "TextFile" (the default of docks/filesystem/textfile_extensions, 4.3 to master)
+ * when no resource loader claims them. Every export mode skips TextFile entries; only include_filter adds them.
+ * json is not among them in practice: the JSON loader claims it.
+ */
+export const TEXT_FILE_EXT = new Set("txt md cfg ini log yml yaml toml xml".split(" "));
+
+/**
+ * The dependencies the exporter follows in the "scenes" and "resources" modes: EditorFileSystem stores what
+ * ResourceLoader::get_dependencies returns, which is the [ext_resource] list of text and binary resources, and for an
+ * imported asset the dependencies of its imported copy (approximated here by what the .import pulls in). GDScript
+ * reports none (GDScriptParser::get_dependencies returns an empty list, "TODO: Keep track of deps", 4.3 to master) and
+ * shaders none, so preload, extends, class_name and #include are not followed.
+ */
+export const EXPORT_FOLLOWS = new Set(["ext_resource", "import", "generated"]);
+
+const PACKED_SCENE_EXT = new Set(["tscn", "scn", "glb", "gltf", "fbx", "blend", "dae"]);
+/** ResourceLoader::get_resource_type(f) == "PackedScene": the .import says so, else a scene or a model by extension. */
+const isScene = (project, f) => {
+  const type = project.importOf(f)?.type;
+  return typeof type === "string" ? type === "PackedScene" : PACKED_SCENE_EXT.has(extOf(f));
+};
+
+/** Whether the editor's file system lists a file as something an export can pack (not a TextFile, not unknown). */
+function listed(graph, f) {
+  if ((graph.companions.get(f) ?? []).some((c) => c.endsWith(".import"))) return true;
+  return !TEXT_FILE_EXT.has(extOf(f));
+}
+
+/**
+ * The files a preset packs, as EditorExportPlatform::export_project_files decides them (4.3 to master): the mode's
+ * files, then *.icns and *.ico, then include_filter (matching files only, without their dependencies), minus
+ * exclude_filter; the icon and boot splash image are saved after that, whatever the filters say. In the "scenes"
+ * and "resources" modes the mode's files are the picked ones (in "scenes" only PackedScenes) and every autoload, each
+ * with its dependencies; the main scene and other files named by project settings are not added. Returns
+ * {files: Set, why: (file) => the reason it is not packed}.
+ */
+export function presetContents(project, graph, preset) {
+  const packed = new Set();
+  const selected = preset.filter === "scenes" || preset.filter === "resources";
+  if (selected) {
+    const nodes = new Set(graph.nodes);
+    const starts = preset.files.filter((f) => nodes.has(f) && (preset.filter === "resources" || isScene(project, f)));
+    for (const r of graph.roots) if (r.kind === "autoload") starts.push(r.file);
+    const queue = [...new Set(starts)];
+    for (const f of queue) packed.add(f);
+    for (let i = 0; i < queue.length; i++) {
+      for (const e of graph.out.get(queue[i]) ?? []) {
+        if (!EXPORT_FOLLOWS.has(e.kind) || packed.has(e.to)) continue;
+        packed.add(e.to);
+        queue.push(e.to);
+      }
+    }
+  } else {
+    for (const f of graph.nodes) if (listed(graph, f) && packedByMode(preset, f)) packed.add(f);
+  }
+  for (const f of graph.nodes) if (/\.(?:ico|icns)$/i.test(f) || matches(f, preset.include)) packed.add(f);
+  const excluded = new Set();
+  for (const f of [...packed]) {
+    if (matches(f, preset.exclude)) {
+      packed.delete(f);
+      excluded.add(f);
+    }
+  }
+  // get_forced_export_files: saved after the filters, so exclude_filter cannot drop them.
+  for (const v of [project.setting("application/config/icon"), project.setting("application/boot_splash/image")]) {
+    if (typeof v !== "string") continue;
+    const f = v.startsWith("uid://") ? project.uidPath(v) : project.rel(v);
+    if (f) {
+      packed.add(f);
+      excluded.delete(f);
+    }
+  }
+  const why = (f) => {
+    if (excluded.has(f)) return "exclude_filter removes it";
+    if (!listed(graph, f)) return `.${extOf(f)} is a text file: exports pack text files only through include_filter`;
+    if (selected) return preset.filter === "scenes" ? "not picked, and not an ext_resource dependency of a picked scene or an autoload" : "not picked, and not an ext_resource dependency of a picked file or an autoload";
+    if (preset.filter === "exclude") return "the preset excludes it";
+    if (preset.filter === "customized") return "the preset removes it";
+    return "not packed";
+  };
+  return { files: packed, why };
+}
+
+// References that need the file at run time, and how each is named in evidence.
+const NEEDS = { load: "load()", preload: "preload()", extends: "extends", include: "#include", class_name: "class_name use", string: "path in a string", ext_resource: "ext_resource" };
+// Settings that name files the editor uses, not the game.
+const EDITOR_SETTING = /^(?:editor|editor_plugins|importer_defaults|filesystem)\//;
+const NOT_RES = new Set(["project.godot", "export_presets.cfg", "override.cfg"]);
+
+/** The first line of `text` that matches, 1-based, with the line itself. */
+function findLine(text, test) {
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) if (test(lines[i])) return { line: i + 1, code: lines[i].trim().slice(0, 160) };
+  return null;
+}
+
+/** Where `from` names `to`: its res:// path, a uid that resolves to it, its path relative to `from`, or a class name. */
+function referenceLine(project, graph, from, to, kind) {
+  const text = project.text(from);
+  if (!text) return null;
+  if (kind === "class_name") {
+    const name = [...graph.classes].find(([, file]) => file === to)?.[0];
+    if (name) {
+      const re = new RegExp(`\\b${name}\\b`);
+      const blank = (l) => l.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""').replace(/#.*$/, "");
+      return findLine(text, (l) => re.test(blank(l)));
+    }
+  }
+  const uids = new Set();
+  for (const m of text.matchAll(/uid:\/\/[a-z0-9]+/g)) if (project.uidPath(m[0]) === to) uids.add(m[0]);
+  const base = dirOf(from);
+  const relative = to.startsWith(base) ? to.slice(base.length) : null;
+  const lower = "res://" + to.toLowerCase();
+  return findLine(text, (l) => l.toLowerCase().includes(lower) || [...uids].some((u) => l.includes(u)) || (relative && (l.includes(`"${relative}"`) || l.includes(`'${relative}'`))));
+}
+
+/**
+ * Files the game needs that a preset does not pack: what the shipped code and content load by path (load(),
+ * change_scene_to_file(), preload, extends, class_name, a res:// string, a folder a path is built into), their
+ * ext_resource dependencies when the preset drops them, and the main scene, autoloads and settings files. Only
+ * references from files that run count (reached from the main scene, the autoloads and the settings, fuzzy file-name
+ * matches left out), and a missing file is followed as if it shipped, so one pass names everything it needs too
+ * (in the "scenes" and "resources" modes with the dependencies that picking it brings). One entry per preset and
+ * file: {preset, mode, file, from, line, code, via, why}, or for a folder {preset, mode, folder, files, from, line,
+ * code, via, why}.
+ */
+export function missingFromExport(project, graph = buildDeps(project)) {
+  const out = [];
+  if (!graph.presets.length) return out;
+  const engineRoots = graph.roots.filter((r) => r.kind === "main_scene" || r.kind === "autoload" || (r.kind === "setting" && !EDITOR_SETTING.test(r.via ?? "")));
+  const runs = reach(graph, [...new Set(engineRoots.map((r) => r.file))], { skip: new Set(["name"]) });
+  for (const preset of graph.presets) {
+    const { files: packed, why } = presetContents(project, graph, preset);
+    const selected = preset.filter === "scenes" || preset.filter === "resources";
+    const ships = new Set(packed);
+    const queue = [];
+    // Code runs when its file ships; a C# script is compiled into the assembly whether or not its file ships.
+    for (const f of runs.keys()) if (packed.has(f) || extOf(f) === "cs") queue.push(f);
+    const seen = new Set();
+    const add = (entry, files) => {
+      const key = entry.file ?? entry.folder;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ preset: preset.name, mode: preset.filter, ...entry });
+      // Once it ships, what it needs counts too: a picked file brings its ext_resource dependencies with it.
+      const more = [...files];
+      for (let i = 0; i < more.length; i++) {
+        if (ships.has(more[i])) continue;
+        ships.add(more[i]);
+        queue.push(more[i]);
+        if (selected && entry.file) for (const e of graph.out.get(more[i]) ?? []) if (EXPORT_FOLLOWS.has(e.kind)) more.push(e.to);
+      }
+    };
+    for (const r of engineRoots) {
+      if (packed.has(r.file) || NOT_RES.has(r.file)) continue;
+      const key = r.kind === "main_scene" ? "application/run/main_scene" : r.kind === "autoload" ? `autoload/${r.via}` : String(r.via).replace(/ \(default\)$/, "");
+      const at = findLine(project.settingsText, (l) => l.startsWith(key.slice(key.indexOf("/") + 1) + "="));
+      add({ file: r.file, from: "project.godot", ...(at ? { line: at.line, code: at.code } : {}), via: r.kind === "main_scene" ? "main scene" : r.kind === "autoload" ? "autoload" : `project setting ${key}`, why: why(r.file) }, [r.file]);
+    }
+    for (let i = 0; i < queue.length; i++) {
+      const from = queue[i];
+      for (const e of graph.out.get(from) ?? []) {
+        if (!NEEDS[e.kind] || ships.has(e.to) || NOT_RES.has(e.to) || isHidden(e.to)) continue;
+        const at = referenceLine(project, graph, from, e.to, e.kind);
+        // A class name only in comments or strings is no use; an [ext_resource] path that its uid overrides is not loaded.
+        if (e.kind === "class_name" && !at) continue;
+        if (e.kind === "string" && at?.code.startsWith("[ext_resource")) continue;
+        add({ file: e.to, from, ...(at ? { line: at.line, code: at.code } : {}), via: NEEDS[e.kind], why: why(e.to) }, [e.to]);
+      }
+      for (const d of graph.dynamicByFile.get(from) ?? []) {
+        if (d.root) continue;
+        const under = graph.underPrefix(d.prefix).filter((f) => !isHidden(f));
+        if (!under.length || under.some((f) => ships.has(f))) continue;
+        const code = d.line ? project.text(from)?.split("\n")[d.line - 1]?.trim().slice(0, 160) : null;
+        // include_filter "folder/*" adds the files of the folder only, without their dependencies.
+        add({ folder: d.prefix, files: under.length, from, ...(d.line ? { line: d.line } : {}), ...(code ? { code } : {}), via: "path built at run time", why: under.every((f) => !listed(graph, f)) ? "text files: exports pack them only through include_filter" : why(under[0]) }, under);
+      }
+    }
+  }
+  return out;
 }

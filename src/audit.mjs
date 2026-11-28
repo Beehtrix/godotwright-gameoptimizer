@@ -16,9 +16,10 @@ import { analyze as analyzeCanvas } from "./analyze/canvas.mjs";
 import { analyze as analyzePhysics } from "./analyze/physics.mjs";
 import { analyze as analyzeLoadTime } from "./analyze/loadtime.mjs";
 import { analyze as analyzeTargets } from "./analyze/targets.mjs";
+import { analyze as analyzeRuntime } from "./analyze/runtime.mjs";
 
 /** Rule families that see the whole project: each gets (project, ctx) and returns findings. */
-const FAMILIES = [analyzeAudio, analyzeMaterials, analyzeEnvironment, analyzeCanvas, analyzePhysics, analyzeLoadTime, analyzeTargets];
+const FAMILIES = [analyzeAudio, analyzeMaterials, analyzeEnvironment, analyzeCanvas, analyzePhysics, analyzeLoadTime, analyzeTargets, analyzeRuntime];
 export { TARGETS } from "./config.mjs";
 
 const SEVERITY = { high: 0, medium: 1, low: 2, info: 3 };
