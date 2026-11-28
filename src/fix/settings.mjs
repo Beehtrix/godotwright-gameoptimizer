@@ -1,4 +1,6 @@
-// Fixes that edit project.godot and .import files.
+// Fixes that edit project.godot and .import files. Both are edited as sections (src/godot/tscn.mjs): what a fix
+// does not set is written back byte for byte, comments, multi-line values and CRLF line endings included.
+import { createHash } from "node:crypto";
 import { parseSections, writeSections, makeSection } from "../godot/tscn.mjs";
 import { writeVariant } from "../godot/variant.mjs";
 import { recommendedSettings } from "../analyze/settings.mjs";
@@ -13,6 +15,7 @@ export function editProjectSettings(text, values) {
     const tag = path.slice(0, slash);
     const key = path.slice(slash + 1);
     let sec = sections.find((s) => s.tag === tag);
+    if (!sec && value === undefined) continue; // nothing to remove: no empty section either
     if (!sec) {
       sec = makeSection(tag, {});
       sec.ini = true;
@@ -26,8 +29,7 @@ export function editProjectSettings(text, values) {
     if (value === undefined) sec.remove(key);
     else sec.set(key, value && typeof value === "object" && "raw" in value ? value.raw : writeVariant(value));
   }
-  let out = writeSections(sections);
-  return out.replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n");
+  return writeSections(sections);
 }
 
 export function fixSettings(project, tx, ctx) {
@@ -54,15 +56,41 @@ function setImportParams(project, tx, resPath, params) {
     }
   }
   if (!changed) return false;
-  tx.write(file, writeSections(sections).replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n"));
+  tx.write(file, writeSections(sections));
   // Godot re-imports a file when its .md5 stamp is missing.
-  const remap = sections.find((s) => s.tag === "remap");
-  const dest = remap?.get("path") ?? remap?.get("path.s3tc") ?? remap?.get("path.bptc");
-  if (typeof dest === "string") {
-    const md5 = project.rel(dest).replace(/\.[^.\/]+$/, ".md5");
-    if (project.exists(md5)) tx.delete(md5);
-  }
+  const md5 = importStamp(project, resPath, sections);
+  if (md5 && project.exists(md5)) tx.delete(md5);
   return true;
+}
+
+/**
+ * The .md5 stamp Godot keeps for an imported file: `<imported dir>/<file>-<md5 of its res:// path>.md5`
+ * (ResourceFormatImporter::get_import_base_path + ".md5", read by EditorFileSystem::_test_for_reimport). The
+ * imported files share that base: `<base>.ctex`, or `<base>.s3tc.ctex` and `<base>.etc2.ctex` for a VRAM-compressed
+ * texture, so the stamp is the first remap path cut after `<file>-<id>`, else built from the source path.
+ */
+export function importStamp(project, resPath, sections) {
+  const remap = sections.find((s) => s.tag === "remap");
+  const file = resPath.split("/").pop();
+  const dests = (remap?.props ?? []).filter((p) => p.key === "path" || p.key.startsWith("path.")).map((p) => remap.get(p.key)).filter((v) => typeof v === "string");
+  for (const d of dests) {
+    const rel = project.rel(d);
+    const slash = rel.lastIndexOf("/");
+    const name = rel.slice(slash + 1);
+    if (!name.startsWith(file + "-")) continue;
+    const id = name.slice(file.length + 1).split(".")[0];
+    if (id) return inside(project, `${rel.slice(0, slash + 1)}${file}-${id}.md5`);
+  }
+  const dir = dests.length ? project.rel(dests[0]).replace(/[^/]*$/, "") : ".godot/imported/";
+  return inside(project, `${dir}${file}-${createHash("md5").update(`res://${resPath}`).digest("hex")}.md5`);
+}
+
+function inside(project, rel) {
+  try {
+    return project.relInside(rel);
+  } catch {
+    return null; // a remap path that leads out of the project: not a stamp of ours to delete
+  }
 }
 
 export function fixTextures(project, tx, { sizeLimit = 0 } = {}) {

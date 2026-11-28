@@ -68,6 +68,18 @@ export class Project {
     if (isAbsolute(absOrRes)) return relative(this.root, absOrRes).replace(/\\/g, "/");
     return absOrRes.replace(/\\/g, "/").replace(/^\.\//, "");
   }
+  /**
+   * The project-relative path of a file inside the project, as rel() writes it. A path outside the project root
+   * (../, an absolute path elsewhere, res://../) or the root itself is an OptimizerError that names the path.
+   */
+  relInside(absOrRes) {
+    const rel = this.rel(String(absOrRes ?? ""));
+    const back = relative(this.root, resolve(this.root, rel));
+    if (!back || back === ".." || back.startsWith("../") || back.startsWith("..\\") || isAbsolute(back)) {
+      throw new OptimizerError(`"${absOrRes}" is outside the project ${this.root}: nothing was written.`, "Pass a file inside the project folder, as a res:// or project-relative path.");
+    }
+    return rel;
+  }
   exists(resPath) {
     return existsSync(this.abs(resPath));
   }

@@ -14,7 +14,7 @@ function setCompressMode(project, tx, resPath, mode) {
   const params = sections.find((s) => s.tag === "params");
   if (!params || params.rawOf("compress/mode") === String(mode)) return false;
   params.set("compress/mode", String(mode));
-  tx.write(file, writeSections(sections).replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n"));
+  tx.write(file, writeSections(sections));
   // Godot re-imports a file whose .md5 stamp is missing.
   const dest = sections.find((s) => s.tag === "remap")?.get("path");
   if (typeof dest === "string") {

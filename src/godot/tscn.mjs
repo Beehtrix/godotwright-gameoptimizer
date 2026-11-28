@@ -1,17 +1,20 @@
 // Lossless reader and writer for Godot text resources (.tscn, .tres) and for the ini-like files that share the
 // layout (project.godot, .import, export_presets.cfg). A file is a list of sections; a section is a header line and
-// properties. Untouched sections are written back byte for byte.
+// properties. Untouched sections are written back byte for byte; an edited section is patched in its own text (the
+// changed values replaced, removed lines dropped, new properties added after the last one), so its comments, blank
+// lines, multi-line values and line endings stay as they were. A CRLF file stays CRLF.
 import { parseVariant } from "./variant.mjs";
 
 export class Section {
   constructor(tag, attrs, headerRaw) {
     this.tag = tag; // "gd_scene", "ext_resource", "sub_resource", "node", "connection", "resource", "" (preamble)
     this.attrs = attrs; // parsed header attributes
-    this.headerRaw = headerRaw;
-    this.props = []; // {key, raw} in order; raw is the text after "= "
-    this.lead = []; // comment / blank lines inside the section, kept in place: {at: index in props, text}
+    this.headerRaw = headerRaw; // the header line as written, without its line ending
+    this.props = []; // {key, raw} in order; raw is the text after "= ", with \n line endings inside multi-line values
     this.dirty = false;
-    this.raw = null; // original text of the whole section
+    this.raw = null; // original text of the whole section (null for a section made in code)
+    this.eol = "\n"; // line ending of the file the section was read from
+    this._orig = []; // parsed sections: where each original property sits in raw
     this._cache = new Map();
   }
   has(key) {
@@ -55,20 +58,46 @@ export class Section {
     for (const [k, v] of Object.entries(this.attrs)) parts.push(`${k}=${attrText(v)}`);
     return "[" + parts.join(" ") + "]";
   }
-  toString() {
+  /** The section as text, with `eol` line endings for what is generated (default: the ending of its own file). */
+  toString(eol = this.eol) {
     if (!this.dirty && this.raw !== null) return this.raw;
-    const lines = [];
+    if (this.raw !== null) return this.patched(eol);
+    const kv = this.ini ? "=" : " = ";
+    const lines = this.props.map((p) => `${p.key}${kv}${p.raw}\n`).join("");
     const h = this.header();
-    if (h) lines.push(h);
-    if (this.tag === "" && this.preamble) return this.preamble + "\n" + this.props.map((p) => `${p.key}=${p.raw}`).join("\n") + "\n\n";
-    if (this.ini) {
-      // project.godot and .import files: a blank line after the header, key=value, a blank line at the end.
-      if (h) lines.push("");
-      for (const p of this.props) lines.push(`${p.key}=${p.raw}`);
-      return lines.join("\n") + "\n\n";
+    // project.godot and .import files: a blank line after the header and one at the end, as Godot writes them.
+    const out = this.ini ? (h ? `${h}\n\n` : "") + lines + (lines ? "\n" : "") : (h ? `${h}\n` : "") + lines;
+    return eol === "\n" ? out : out.replace(/\r?\n/g, eol);
+  }
+  /** An edited section that was read from a file: its own text with only the edited lines changed. */
+  patched(eol) {
+    const raw = this.raw;
+    const conv = (t) => (eol === "\n" ? t : t.replace(/\r?\n/g, eol));
+    const edits = []; // [start, end, text, isInsert]
+    if (this.headerDirty && this._head) edits.push([this._head.start, this._head.end, this.header(), false]);
+    const alive = new Set(this.props);
+    let insertAt = this._body ?? raw.length;
+    for (const o of this._orig) {
+      if (!alive.has(o.p)) edits.push([o.line, o.next, "", false]);
+      else if (o.p.raw !== o.value) edits.push([o.vs, o.ve, conv(o.p.raw), false]);
+      insertAt = o.next;
     }
-    for (const p of this.props) lines.push(`${p.key} = ${p.raw}`);
-    return lines.join("\n") + "\n";
+    const orig = new Set(this._orig.map((o) => o.p));
+    const added = this.props.filter((p) => !orig.has(p));
+    if (added.length) {
+      const kv = this.ini ? "=" : " = ";
+      edits.push([insertAt, insertAt, added.map((p) => `${p.key}${kv}${conv(p.raw)}${eol}`).join(""), true]);
+    }
+    edits.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let out = "";
+    let pos = 0;
+    for (const [start, end, text, insert] of edits) {
+      out += raw.slice(pos, start);
+      if (insert && out && !out.endsWith("\n")) out += eol;
+      out += text;
+      pos = Math.max(pos, end);
+    }
+    return out + raw.slice(pos);
   }
 }
 
@@ -127,60 +156,86 @@ function parseHeader(line) {
 }
 
 export function parseSections(text, { ini = false } = {}) {
-  text = text.replace(/\r\n/g, "\n");
+  // Line endings stay in the raw text (so untouched sections are written back as they were); values are read
+  // with \n endings.
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const sections = [];
   let cur = new Section("", {}, null);
   cur.ini = ini;
   let curStart = 0;
   let i = 0;
   const n = text.length;
+  const lineEnd = (at) => {
+    const e = text.indexOf("\n", at);
+    return e < 0 ? n : e;
+  };
   const close = (end) => {
     cur.raw = text.slice(curStart, end);
+    cur.eol = eol;
+    for (const o of cur._orig) for (const k of ["line", "vs", "ve", "next"]) o[k] -= curStart;
+    if (cur._head) {
+      cur._head.start -= curStart;
+      cur._head.end -= curStart;
+    }
+    if (cur._body !== undefined) cur._body -= curStart;
     if (cur.tag !== "" || cur.raw.length > 0) sections.push(cur);
   };
   while (i < n) {
-    let eol = text.indexOf("\n", i);
-    if (eol < 0) eol = n;
-    const line = text.slice(i, eol);
+    const eolAt = lineEnd(i);
+    const line = text.slice(i, eolAt);
     const t = line.trimStart();
     if (t.startsWith("[") && (ini || /^\[[A-Za-z_]/.test(t)) && !/^\[[^\]]*$/.test(t)) {
       close(i);
       const { tag, attrs } = parseHeader(t);
-      cur = new Section(tag, attrs, line);
+      const lineText = line.replace(/\r$/, "");
+      cur = new Section(tag, attrs, lineText);
       cur.ini = ini;
       curStart = i;
-      i = eol + 1;
+      cur._head = { start: i + (line.length - t.length), end: i + lineText.length };
+      let body = Math.min(n, eolAt + 1);
+      // New properties of an empty ini section go after the blank line Godot writes below the header.
+      if (ini && body < n && text.slice(body, lineEnd(body)).trim() === "") body = Math.min(n, lineEnd(body) + 1);
+      cur._body = body;
+      i = eolAt + 1;
       continue;
     }
     const eq = /^([^\s=;#\[][^=]*?)\s*=\s*/.exec(line);
     if (eq) {
       const vs = i + eq[0].length;
-      const ve = valueEnd(text, vs);
-      cur.props.push({ key: eq[1], raw: text.slice(vs, ve).trimEnd() });
-      i = ve + 1;
+      const end = valueEnd(text, vs);
+      const value = text.slice(vs, end).trimEnd();
+      const p = { key: eq[1], raw: value.replace(/\r\n/g, "\n") };
+      cur.props.push(p);
+      cur._orig.push({ p, value: p.raw, line: i, vs, ve: vs + value.length, next: Math.min(n, end + 1) });
+      i = end + 1;
       continue;
     }
-    if (t !== "") {
-      cur.hasComments = true;
-      if (cur.tag === "") cur.preamble = (cur.preamble ?? "") + line + "\n";
-    }
-    i = eol + 1;
+    if (t.trim() !== "") cur.hasComments = true;
+    i = eolAt + 1;
   }
   close(n);
+  sections.eol = eol;
   return sections;
 }
 
-export function writeSections(sections) {
+/**
+ * Writes sections back as one file. Untouched sections are their original bytes; an edited or new section is
+ * separated from its neighbours by one blank line. Generated text uses the file's line ending.
+ */
+export function writeSections(sections, eol = sections.eol ?? sections.find((s) => s.raw !== null)?.eol ?? "\n") {
+  const blank = eol + eol;
   let out = "";
   let prevDirty = false;
+  let lastDirty = false;
   for (const s of sections) {
     const dirty = s.dirty || s.raw === null;
-    // Sections are separated by one blank line; untouched ones carry their own.
-    if (out && (dirty || prevDirty) && !out.endsWith("\n\n")) out += out.endsWith("\n") ? "\n" : "\n\n";
-    out += s.toString();
+    if (out && (dirty || prevDirty) && !out.endsWith(blank) && !out.endsWith("\n\n")) out += out.endsWith("\n") ? eol : blank;
+    out += s.toString(eol);
     prevDirty = dirty;
+    lastDirty = dirty;
   }
-  return out.replace(/\n{2,}$/, "\n");
+  // A generated or edited last section ends in one line ending; an untouched one keeps what it had.
+  return lastDirty ? out.replace(/(?:\r?\n)+$/, eol) : out;
 }
 
 /** A parsed scene or resource file with lookups. */
