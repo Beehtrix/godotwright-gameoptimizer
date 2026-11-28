@@ -14,6 +14,10 @@
 - `optimizer_audit` lists `cell_size` in its input schema, so `audit --cell-size 8` works on the CLI and agents see
   the input over MCP; a bad value is refused as for `costmap`. Before, the CLI refused the option. Thanks to
   @KripakaraMN15! (#19, #21)
+- `undo` refuses an id that is not a whole number (`undo abc`, `undo 1.5`, `undo --id abc`) with an error that
+  repeats what was typed, and an id that is not in the journal is an error too (exit 2 on the CLI, `isError` over
+  MCP) that lists the entries. Before, `undo abc` silently undid the last fix and `undo 99` exited 0. Thanks to
+  @KripakaraMN15! (#22, #24)
 
 ## 0.2.0
 
