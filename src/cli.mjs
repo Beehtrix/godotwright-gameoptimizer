@@ -1,5 +1,5 @@
 // Command line: every tool as a command, JSON out with --json, readable text otherwise.
-import { TOOLS, toolByName, FIXES, validateEnumArgs } from "./tools.mjs";
+import { TOOLS, toolByName, FIXES, validateEnumArgs, applyDefaults } from "./tools.mjs";
 import { OptimizerError } from "./project.mjs";
 
 import { VERSION } from "./version.mjs";
@@ -157,7 +157,7 @@ export async function main(argv) {
     const { args, json } = parseArgs(rest, tool, command);
     for (const req of tool.inputSchema.required ?? []) if (args[req] === undefined) throw new OptimizerError(`${command} needs <${req}>.`, HELP.split("\n").find((l) => l.trim().startsWith(command)) ?? "");
     validateEnumArgs(tool, args);
-    const result = await tool.handler(args);
+    const result = await tool.handler(applyDefaults(tool, args));
     process.stdout.write((json ? JSON.stringify(result, null, 2) : text(command, result, tool)) + "\n");
     if (typeof tool.exitCode === "function") return tool.exitCode(result);
     if (command === "compare" && result.performance === "worse") return 1;

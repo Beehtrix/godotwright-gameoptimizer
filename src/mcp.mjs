@@ -1,7 +1,7 @@
 // MCP server over stdio (JSON-RPC 2.0, newline-delimited). No dependencies: any MCP client can start it with
 // `npx -y github:laaielichter/godotwright-gameoptimizer mcp`.
 import { createInterface } from "node:readline";
-import { TOOLS, toolByName, validateEnumArgs } from "./tools.mjs";
+import { TOOLS, toolByName, validateEnumArgs, applyDefaults } from "./tools.mjs";
 import { OptimizerError } from "./project.mjs";
 import { VERSION } from "./version.mjs";
 import { RESOURCES, RESOURCE_TEMPLATES, readResource, PROMPTS, getPrompt, complete, InvalidParams } from "./mcp-extras.mjs";
@@ -40,7 +40,7 @@ async function route({ id, method, params }, fail) {
         const args = params.arguments ?? {};
         for (const req of tool.inputSchema.required ?? []) if (args[req] === undefined) throw new OptimizerError(`Missing required input "${req}".`);
         validateEnumArgs(tool, args);
-        const result = await tool.handler(args);
+        const result = await tool.handler(applyDefaults(tool, args));
         return reply({ content: [{ type: "text", text: JSON.stringify(result, null, 1) }], structuredContent: result });
       } catch (e) {
         const message = e instanceof OptimizerError ? `${e.message}${e.hint ? `\n${e.hint}` : ""}` : `Internal error: ${e?.stack ?? e}`;

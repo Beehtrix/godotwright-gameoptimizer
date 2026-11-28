@@ -15,9 +15,9 @@ import { census } from "./census.mjs";
 import { bench, compare, importProject, findGodot } from "./bench.mjs";
 import { textureInventory } from "./analyze/textures.mjs";
 import { writeDemoWorld } from "./demo.mjs";
-import { EXPLAIN } from "./explain.mjs";
+import { EXPLAIN, resolveExplain } from "./explain.mjs";
 
-const projectProp = { type: "string", description: "Folder of the Godot project (the one with project.godot), or any path inside it. Default: the current folder." };
+const projectProp = { type: "string", description: "Folder of the Godot project (the one with project.godot), or any path inside it. Default: $GAMEOPTIMIZER_PROJECT, else the current folder." };
 const sceneProp = { type: "string", description: "Scene to work on, as a res:// or project-relative path. Default: the main scene, or the largest world scene." };
 const targetProp = { type: "string", enum: TARGETS, description: "Hardware the game ships on: desktop (default), mobile, web, steamdeck or vr. Rules and recommended settings follow it. Default: `target` in gameoptimizer.json, else desktop." };
 
@@ -76,6 +76,25 @@ export function validateEnumArgs(tool, args) {
       );
     }
   }
+}
+
+// A value the caller did not really give: missing, empty, or an unexpanded "${...}" placeholder (a plugin setting
+// left blank). findGodot in bench.mjs treats GODOT the same way.
+const unset = (v) => v === undefined || v === null || (typeof v === "string" && (!v.trim() || v.includes("${")));
+
+/** The project of a tool call that names none: GAMEOPTIMIZER_PROJECT, else the current folder. */
+export function defaultProject(env = process.env) {
+  return unset(env.GAMEOPTIMIZER_PROJECT) ? "." : env.GAMEOPTIMIZER_PROJECT.trim();
+}
+
+/**
+ * The arguments with the defaults the environment gives, for tools whose schema has a `project`. The CLI and the MCP
+ * server call it before the handler, so an agent started in another folder still works on its game. A census of a
+ * .pck (`pack`) needs no project.
+ */
+export function applyDefaults(tool, args, env = process.env) {
+  if (!Object.hasOwn(tool.inputSchema.properties ?? {}, "project") || !unset(args.project) || !unset(args.pack)) return args;
+  return { ...args, project: defaultProject(env) };
 }
 
 export const TOOLS = [
@@ -350,14 +369,13 @@ export const TOOLS = [
   {
     name: "optimizer_explain",
     title: "Explain a finding or a technique",
-    description: "What a finding means, why it costs performance in Godot, how the fix works and what to check afterwards. Pass a finding id from optimizer_audit (e.g. world/monolithic-scene) or a topic: streaming, instancing, visibility-ranges, quality-tiers, governor, shader-stutter, textures, shadows, occlusion, precision, physics, workflow.",
+    description: `What a finding means, why it costs performance in Godot, how the fix works and what to check afterwards. Pass a finding id from optimizer_audit or optimizer_census (e.g. world/monolithic-scene) or a topic: ${Object.keys(EXPLAIN).join(", ")}.`,
     inputSchema: { type: "object", required: ["topic"], properties: { topic: { type: "string", description: "Finding id or topic." } } },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     handler(a) {
-      const key = String(a.topic).toLowerCase();
-      const hit = EXPLAIN[key] ?? Object.entries(EXPLAIN).find(([k, v]) => v.findings?.some((f) => key.startsWith(f) || f === key) || key.includes(k))?.[1];
-      if (!hit) return { topic: a.topic, found: false, topics: Object.keys(EXPLAIN) };
-      return { topic: a.topic, ...hit };
+      const topic = resolveExplain(a.topic);
+      if (!topic) return { topic: a.topic, found: false, topics: Object.keys(EXPLAIN) };
+      return { topic: a.topic, ...EXPLAIN[topic] };
     },
   },
   {

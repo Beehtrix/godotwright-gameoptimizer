@@ -18,6 +18,11 @@
       "name": "Godot 4 program",
       "description": "Path of the Godot 4 binary, only for measuring (bench, census, import). Leave empty to look for godot on the PATH.",
       "envVar": "GODOT"
+    },
+    {
+      "name": "Godot project",
+      "description": "Folder with your project.godot, used when a tool call names no project. Leave empty to use the folder Gemini CLI runs in.",
+      "envVar": "GAMEOPTIMIZER_PROJECT"
     }
   ]
 }

@@ -19,11 +19,12 @@ from the audit and need no Godot, so they run on any CI machine in seconds. Meas
 2. Findings the team accepts go in `gameoptimizer.json` at the project root under `ignore`, each with its reason:
    `{"id": "world/no-occluders", "reason": "indoor levels only"}`. A `file` glob limits it to some files, and an id
    that ends in `*` covers a family. Ignored findings leave the score and the plan.
-3. `optimizer_check {project, save_baseline: true}` saves today's findings in `.gameoptimizer/audit-baseline.json`.
+3. `optimizer_check {project, save_baseline: true}` saves today's findings in `gameoptimizer.baseline.json` at the
+   project root.
    With `new_only: true` (`--new-only`) the finding budgets (`high_max`, `medium_max`, `findings_max`) then count
    only findings that are not in the baseline, so an old project can adopt budgets without fixing everything first.
-   Commit the baseline with `git add -f .gameoptimizer/audit-baseline.json`: the folder stays in `.gitignore`, and git
-   keeps tracking a file once it is added. Save it again when the team accepts the findings of today.
+   Commit it next to `gameoptimizer.json` (`.gameoptimizer/` stays in `.gitignore`). Save it again when the team
+   accepts the findings of today.
 
 ## 2. Write the budgets
 

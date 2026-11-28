@@ -8,7 +8,8 @@
         "mcp"
       ],
       "env": {
-        "GODOT": "${user_config.godot}"
+        "GODOT": "${user_config.godot}",
+        "GAMEOPTIMIZER_PROJECT": "${user_config.project}"
       }
     }
   }

@@ -1,7 +1,7 @@
 // MCP resources, prompts and completions: the guides an agent can read before it starts, the explain topics as
 // documents, and the optimization loops as prompts that spell out each tool call. mcp.mjs serves them.
 import { readFileSync } from "node:fs";
-import { EXPLAIN } from "./explain.mjs";
+import { EXPLAIN, resolveExplain } from "./explain.mjs";
 import { TARGETS } from "./audit.mjs";
 import { toolByName } from "./tools.mjs";
 
@@ -51,13 +51,6 @@ function renderExplain(topic) {
   return out.join("\n") + "\n";
 }
 
-/** The topic for a topic name or a finding id: an exact id beats a prefix entry such as "live/". */
-function explainTopic(key) {
-  if (Object.hasOwn(EXPLAIN, key)) return key;
-  const entries = Object.entries(EXPLAIN);
-  return entries.find(([, e]) => e.findings?.includes(key))?.[0] ?? entries.find(([, e]) => e.findings?.some((f) => f.endsWith("/") && key.startsWith(f)))?.[0] ?? null;
-}
-
 const explainResource = (topic) => {
   const e = EXPLAIN[topic];
   return { uri: EXPLAIN_PREFIX + encodeURIComponent(topic), name: `explain/${topic}`, title: e.title ?? topic, description: `Why it costs in Godot, how the fix works, what to check afterwards.${e.findings?.length ? ` Covers ${e.findings.map((f) => (f.endsWith("/") ? `${f}*` : f)).join(", ")}.` : ""}`, mimeType: MD };
@@ -81,7 +74,8 @@ export function readResource(uri) {
   } catch {
     return null; // a malformed %-escape names nothing
   }
-  const topic = key && explainTopic(key);
+  // The same lookup as optimizer_explain, so a document and the tool always answer with the same topic.
+  const topic = key && resolveExplain(key);
   return topic ? { text: renderExplain(topic), mimeType: MD } : null;
 }
 
@@ -188,7 +182,7 @@ function ciText({ project: p }) {
 
 1. ${call("optimizer_audit", { project: p })}: today's numbers: \`score\`, \`counts\` (high, medium, low), \`textures.vram_mb\` and the hotspots of each scene (viewTriangles, viewDraws). Set each budget a little worse than today, so the check passes now and fails on a step back.
 2. Write the budgets into gameoptimizer.json at the project root, for example \`${JSON.stringify({ budgets: CI_EXAMPLE })}\`.${lists}
-3. ${call("optimizer_check", { project: p, save_baseline: true })}: records today's findings in .gameoptimizer/audit-baseline.json. Commit that file (\`git add -f\` when .gameoptimizer/ is ignored): with "new_only" the findings budgets then count only findings that are not in it.
+3. ${call("optimizer_check", { project: p, save_baseline: true })}: records today's findings in gameoptimizer.baseline.json at the project root. Commit it next to gameoptimizer.json: with "new_only" the findings budgets then count only findings that are not in it.
 4. ${call("optimizer_check", { project: p, new_only: true })}: pass or fail per budget, with value and limit. Fix or loosen what fails before CI enforces it.
 5. In CI: \`npx -y github:laaielichter/godotwright-gameoptimizer check ${shellWord(p)} --new-only --sarif gameoptimizer.sarif\` exits 1 when a budget fails (the same as ${call("optimizer_check", { project: p, new_only: true, sarif: "gameoptimizer.sarif" })}). Upload the SARIF file with github/codeql-action/upload-sarif, so the findings show as code scanning alerts on the pull request.
 `;

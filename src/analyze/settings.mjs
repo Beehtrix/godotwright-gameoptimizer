@@ -37,6 +37,18 @@ function versionAtLeast(project, major, minor) {
   return a > major || (a === major && b >= minor);
 }
 
+const ON_TARGET = { mobile: "phones and tablets", web: "the web", steamdeck: "the Steam Deck", vr: "VR headsets" };
+const and = (list) => (list.length > 1 ? `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}` : list[0]);
+
+/** What settings/recommended is about: a 3D game (open world or not) or, for a 2D game, only the target's needs. */
+function recommendedDetail(rec, ctx, is3d) {
+  const on = ON_TARGET[ctx.target] ? ` on ${ON_TARGET[ctx.target]}` : "";
+  const what = is3d ? `Safe engine settings for a 3D game${ctx.openWorld ? " with an open world" : ""}${on}.` : `Settings a game needs${on || " on its target hardware"}, 2D or 3D.`;
+  const looks = rec.filter((r) => r.visual).map((r) => r.path.slice(r.path.lastIndexOf("/") + 1));
+  const look = !looks.length ? "None of them changes how the game looks." : looks.length === rec.length ? "Each of them changes how the game looks; the reasons say how." : `${and(looks)} change${looks.length === 1 ? "s" : ""} how the game looks; the others do not.`;
+  return `${what} ${look}`;
+}
+
 export function analyzeSettings(project, ctx = {}) {
   const out = [];
   const cur = (p) => project.setting(p);
@@ -48,7 +60,7 @@ export function analyzeSettings(project, ctx = {}) {
       severity: "medium",
       category: "settings",
       title: `${rec.length} project settings hold the game back`,
-      detail: "Safe engine settings for a 3D game of this size. None of them changes how the game looks, except where marked.",
+      detail: recommendedDetail(rec, ctx, is3d),
       evidence: rec.map((r) => ({ setting: r.path, now: r.current, set: r.value, why: r.why })),
       fix: { fix: "settings" },
       risk: "safe",

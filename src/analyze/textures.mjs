@@ -24,6 +24,15 @@ function texturesUsedIn3D(project) {
   return used;
 }
 
+/**
+ * The size a texture is imported at: process/size_limit (0 = no cap) scales the longer side down to the limit and
+ * the other side in proportion, as ResourceImporterTexture does.
+ */
+export function importedSize(width, height, limit) {
+  if (!(limit > 0) || Math.max(width, height) <= limit) return { width, height };
+  return width >= height ? { width: limit, height: Math.floor((height * limit) / width) } : { width: Math.floor((width * limit) / height), height: limit };
+}
+
 export function textureInventory(project) {
   const used3d = texturesUsedIn3D(project);
   const list = [];
@@ -39,7 +48,10 @@ export function textureInventory(project) {
     const detect = imp ? imp.param("detect_3d/compress_to") : undefined;
     const in3d = used3d.has(f);
     const hdr = info.format === "exr" || info.format === "hdr";
-    list.push({ path: f, width: info.width, height: info.height, alpha: info.alpha, bytes: info.bytes, imported: !!imp, importer, mode, compressed, mipmaps, detect3d: detect, in3d, vram: vramBytes(info, { compressed, mipmaps, hdr }), vramIfFixed: in3d ? vramBytes(info, { compressed: true, mipmaps: true, hdr }) : null });
+    // width and height stay the source's; the GPU holds the imported size.
+    const sizeLimit = Number(imp?.param("process/size_limit")) || 0;
+    const gpu = { ...info, ...importedSize(info.width, info.height, sizeLimit) };
+    list.push({ path: f, width: info.width, height: info.height, sizeLimit, alpha: info.alpha, bytes: info.bytes, imported: !!imp, importer, mode, compressed, mipmaps, detect3d: detect, in3d, vram: vramBytes(gpu, { compressed, mipmaps, hdr }), vramIfFixed: in3d ? vramBytes(gpu, { compressed: true, mipmaps: true, hdr }) : null });
   }
   return list;
 }
@@ -82,8 +94,13 @@ export function analyzeTextures(project) {
       risk: "reimport",
     });
   }
-  const huge = list.filter((t) => Math.max(t.width, t.height) > 4096);
-  if (huge.length) out.push({ id: "textures/oversized", severity: "medium", category: "memory", title: `${huge.length} textures are larger than 4096 pixels`, detail: "An 8192x8192 texture is 85 MB compressed with mipmaps and 341 MB without compression. Set process/size_limit in its import settings, or split it.", evidence: huge.slice(0, 8).map((t) => ({ file: t.path, size: `${t.width}x${t.height}`, vram_mb: mb(t.vram) })), fix: { fix: "textures", sizeLimit: 4096 }, risk: "visual" });
+  // A texture whose import already caps it at 4096 or less is settled.
+  const huge = list.filter((t) => Math.max(t.width, t.height) > 4096 && !(t.sizeLimit > 0 && t.sizeLimit <= 4096));
+  if (huge.length) {
+    // The textures fix edits only what it can see is used in 3D (fixTextures); a cap for 2D textures is set by hand.
+    const fixable = huge.some((t) => t.imported && t.in3d && t.importer === "texture");
+    out.push({ id: "textures/oversized", severity: "medium", category: "memory", title: `${huge.length} textures are larger than 4096 pixels`, detail: `An 8192x8192 texture is 85 MB compressed with mipmaps and 341 MB without compression. Set process/size_limit in its import settings${fixable ? " (the textures fix sets 4096 for the textures used in 3D; re-import after)" : ""}, or split it.`, evidence: huge.slice(0, 8).map((t) => ({ file: t.path, size: `${t.width}x${t.height}`, vram_mb: mb(t.vram), in3d: t.in3d })), fix: fixable ? { fix: "textures", size_limit: 4096 } : null, risk: "visual" });
+  }
   const notImported = list.filter((t) => !t.imported).length;
   if (notImported > 0 && notImported === list.length) out.push({ id: "textures/not-imported", severity: "info", category: "memory", title: "The project has not been imported yet", detail: "No .import files: run `godot --headless --import` once, then audit again so the import settings can be checked.", fix: null, risk: "none" });
   // Models with embedded textures.

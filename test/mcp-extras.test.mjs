@@ -226,7 +226,7 @@ test("ci-budget agrees with optimizer_check: budget names, command line, baselin
   assert.ok(cli, "a command line with the quoted project");
   assert.equal(cli[1], check.cli.command);
   for (const [, flag] of cli[2].matchAll(/--([a-z-]+)/g)) assert.ok(flag.replace(/-/g, "_") in props, `--${flag}`);
-  const file = /\.gameoptimizer\/[\w-]+\.json/.exec(props.save_baseline.description)?.[0];
+  const file = /gameoptimizer\.baseline\.json/.exec(props.save_baseline.description)?.[0];
   assert.ok(file && text.includes(file), "names the file save_baseline writes");
 });
 

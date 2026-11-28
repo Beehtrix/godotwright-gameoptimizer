@@ -20,6 +20,7 @@
     "skills",
     "plugins",
     "llms.txt",
+    "gameoptimizer.schema.json",
     "AGENTS.md"
   ],
   "engines": {
