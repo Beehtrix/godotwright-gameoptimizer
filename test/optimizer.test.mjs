@@ -128,11 +128,11 @@ test("undo rejects invalid and unknown IDs (#22)", async () => {
     assert.match(mcpRes.result.content[0].text, /Invalid undo ID/);
 
     // CLI must exit with code 2 for invalid and unknown IDs.
-    for (const args of [
-      ["undo", "abc", d.dir],
-      ["undo", "1.5", d.dir],
-      ["undo", "--id", "abc", d.dir],
-      ["undo", "999", d.dir],
+    for (const [args, expectedMessage] of [
+      [["undo", "abc", d.dir], /got "abc"/],
+      [["undo", "1.5", d.dir], /got "1\.5"/],
+      [["undo", "--id", "abc", d.dir], /got "abc"/],
+      [["undo", "999", d.dir], /No journal entry 999/],
     ]) {
       let err = "";
       const origWrite = process.stderr.write.bind(process.stderr);
@@ -150,6 +150,7 @@ test("undo rejects invalid and unknown IDs (#22)", async () => {
 
       assert.equal(code, 2);
       assert.match(err, /^error:/);
+      assert.match(err, expectedMessage);
     }
 
     // All invalid attempts must leave the original entry available to undo.
@@ -167,24 +168,23 @@ test("undo rejects invalid and unknown IDs (#22)", async () => {
     assert.equal(await cliMain(["undo", d.dir]), 0);
 
     // The explicit ID + project form must also work.
-// The explicit ID + project form must also work.
-  const explicitFix = call("optimizer_fix", {
-    project: d.dir,
-    fix: "lights",
-  });
-  assert.ok(explicitFix.journal);
+    const explicitFix = call("optimizer_fix", {
+      project: d.dir,
+      fix: "lights",
+    });
+    assert.ok(explicitFix.journal);
 
-  const entries = call("optimizer_undo", {
-    project: d.dir,
-    list: true,
-  }).journal;
+    const entries = call("optimizer_undo", {
+      project: d.dir,
+      list: true,
+    }).journal;
 
-  const latestEntry = entries[entries.length - 1];
+    const latestEntry = entries[entries.length - 1];
 
-  assert.equal(
-    await cliMain(["undo", String(latestEntry.id), d.dir]),
-    0
-  );
+    assert.equal(
+      await cliMain(["undo", String(latestEntry.id), d.dir]),
+      0
+    );
   } finally {
     d.cleanup();
   }

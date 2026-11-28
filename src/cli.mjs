@@ -52,6 +52,9 @@ function parseArgs(argv, tool, command) {
       else {
         const v = eq > 0 ? a.slice(eq + 1) : argv[++i];
         if (v === undefined) throw new OptimizerError(`Option --${raw} needs a value.`);
+        if (command === "undo" && name === "id" && !/^\d+$/.test(v)) {
+            throw new OptimizerError(`--id must be a whole number (a journal entry), got "${v}".`);
+        }
         args[name] = def.type === "number" ? Number(v) : def.type === "array" ? v.split(",") : v;
       }
     } else pos.push(a);
@@ -65,7 +68,12 @@ function parseArgs(argv, tool, command) {
         throw new OptimizerError(`Unexpected argument "${pos[2]}".`);
       }
 
-      if (pos.length > 0) args.id = Number(pos[0]);
+      if (pos.length > 0) {
+        if (!/^\d+$/.test(pos[0])) {
+          throw new OptimizerError(`ID must be a whole number (a journal entry), got "${pos[0]}".`);
+        }
+        args.id = Number(pos[0]);
+      }
       if (pos.length > 1) args.project = pos[1];
     }
   } else {
@@ -77,7 +85,7 @@ function parseArgs(argv, tool, command) {
     });
   }
   return { args, json };
-  }
+}
 
 const sev = { high: "HIGH  ", medium: "MEDIUM", low: "LOW   ", info: "INFO  " };
 
