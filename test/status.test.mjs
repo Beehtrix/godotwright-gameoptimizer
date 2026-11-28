@@ -1,4 +1,6 @@
 import { test } from "node:test";
+import { Project } from "../src/project.mjs";
+import { compare } from "../src/bench.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, chmodSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -358,7 +360,10 @@ test("report: Markdown with the audit, the journal, the runs and the comparison;
     assert.match(r.markdown, /\| `baseline` \(baseline\) \|/);
     assert.match(r.markdown, /\| `after-lights` \|.*\| -20% \|/);
     assert.ok(r.markdown.includes("## Latest run against the baseline"));
-    assert.match(r.markdown, /`after-lights` against `baseline`: \*\*improvement, picture unchanged\*\*/);
+    // The verdict is compare()'s own: these fake runs have no screenshots, so it must not claim the picture is the same.
+    const { verdict } = compare(new Project(d.dir), "baseline", "after-lights", {});
+    assert.ok(r.markdown.includes(`\`after-lights\` against \`baseline\`: **${verdict}**`), verdict);
+    assert.ok(!/picture unchanged/.test(verdict), "no picture was compared");
     assert.match(r.markdown, /\| frame_ms p50 \| 10 \| 8 \| -20% \| better \|/);
     assert.ok(!r.markdown.includes(d.dir), "no absolute paths");
     assert.equal(r.file, join(d.dir, ".gameoptimizer", "report.md"));

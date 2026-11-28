@@ -25,7 +25,9 @@ function auditSection(a, top) {
   } else L.push("No findings.");
   if (a.plan.steps.length) {
     L.push("", "### Plan", "");
-    for (const s of a.plan.steps) L.push(`${s.step}. ${s.optional ? "(optional) " : ""}${s.title}: ${code(s.cli)} (${s.risk})`);
+    // The plan's commands name the project folder; a report for a pull request must not carry a local path.
+    const local = (cli) => (a.project?.root ? cli.split(`'${a.project.root}'`).join(".").split(`"${a.project.root}"`).join(".").split(a.project.root).join(".") : cli);
+    for (const s of a.plan.steps) L.push(`${s.step}. ${s.optional ? "(optional) " : ""}${s.title}: ${code(local(s.cli))} (${s.risk})`);
   }
   if (a.plan.manual.length) L.push("", `Changes by hand (\`gameoptimizer explain <id>\` says what to change): ${a.plan.manual.map(code).join(", ")}.`);
   return L;
