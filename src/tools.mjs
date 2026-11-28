@@ -10,6 +10,9 @@ import { fixLights, fixRanges, fixInstancing } from "./fix/scene.mjs";
 import { fixPartition } from "./fix/partition.mjs";
 import { fixInstall, fixPolicy } from "./fix/install.mjs";
 import { fixAudio } from "./fix/audio.mjs";
+import { fixExport } from "./fix/export.mjs";
+import { fixPhysics } from "./fix/physics.mjs";
+import { fixOrigin } from "./fix/origin.mjs";
 import { EXTRA_TOOLS } from "./tools/index.mjs";
 import { census } from "./census.mjs";
 import { bench, compare, importProject, findGodot } from "./bench.mjs";
@@ -86,6 +89,9 @@ const FIXES = {
     summary: "Writes the recommended project settings.",
   },
   textures: { run: (p, tx, a) => fixTextures(p, tx, { sizeLimit: a.size_limit ?? 0 }), needsScene: false, summary: "VRAM compression and mipmaps for textures used in 3D (edits .import files; re-import after)." },
+  physics: { run: (p, tx, a) => fixPhysics(p, tx, { interpolation: a.interpolation !== false, maxSteps: a.max_steps }), needsScene: false, summary: "Physics interpolation on, and a cap on physics steps per frame (project settings)." },
+  export: { run: (p, tx, a) => fixExport(p, tx, { preset: a.preset }), needsScene: false, summary: "Export presets: shader baker on (Godot 4.5+), scripts exported as binary tokens." },
+  origin: { run: (p, tx, a) => fixOrigin(p, tx, { scene: a.scene, threshold: a.threshold }), needsScene: true, summary: "Adds a GOOrigin floating-origin node to the world scene (needs install)." },
   audio: { run: (p, tx, a) => fixAudio(p, tx, { minSeconds: a.min_seconds }), needsScene: false, summary: "Compresses long WAV imports (music, ambience) in their .import files; re-import after." },
   lods: { run: (p, tx) => fixLods(p, tx), needsScene: false, summary: "Turns on LOD and shadow-mesh generation for imported models." },
   lights: { run: (p, tx, a) => fixLights(p, tx, { scene: a.scene, paraboloid: !!a.paraboloid }), needsScene: true, summary: "Distance fade for omni and spot lights." },
@@ -233,7 +239,7 @@ export const TOOLS = [
     name: "optimizer_fix",
     title: "Apply one optimization",
     description:
-      "Applies one fix and records it in a journal so optimizer_undo can take it back. Fixes: install (runtime kit: quality tiers, adaptive governor, streamer, spawn queue, shader prewarm), policy (for worlds built from code: every mesh and light that enters the tree at run time gets a visibility range from its size, no shadow when tiny, a distance fade), settings (project settings), textures (VRAM compression and mipmaps for 3D textures), lods (mesh LODs for imported models), audio (compressed imports for long WAV files), lights (distance fade), ranges (visibility ranges sized from each object, tiny shadow casters off), instancing (repeated meshes into one MultiMesh per world cell), partition (world scene into streamed chunks; needs install). Use dry_run first to see what would change. Order: as optimizer_audit's plan lists them; measure with optimizer_bench before and after.",
+      "Applies one fix and records it in a journal so optimizer_undo can take it back. Fixes: install (runtime kit: quality tiers, adaptive governor, streamer, spawn queue, shader prewarm), policy (for worlds built from code: every mesh and light that enters the tree at run time gets a visibility range from its size, no shadow when tiny, a distance fade), settings (project settings), textures (VRAM compression and mipmaps for 3D textures), lods (mesh LODs for imported models), audio (compressed imports for long WAV files), physics (interpolation and a step cap), export (shader baker, binary scripts in export presets), origin (GOOrigin floating origin; needs install), lights (distance fade), ranges (visibility ranges sized from each object, tiny shadow casters off), instancing (repeated meshes into one MultiMesh per world cell), partition (world scene into streamed chunks; needs install). Use dry_run first to see what would change. Order: as optimizer_audit's plan lists them; measure with optimizer_bench before and after.",
     inputSchema: {
       type: "object",
       required: ["fix"],
@@ -256,6 +262,10 @@ export const TOOLS = [
         paraboloid: { type: "boolean", description: "lights: switch small shadowed omni lights to dual-paraboloid shadows (2 passes instead of 6; slightly softer)." },
         size_limit: { type: "number", description: "textures: also cap texture size at this many pixels." },
         min_seconds: { type: "number", description: "audio: compress WAV files at least this long (default 10 s)." },
+        interpolation: { type: "boolean", description: "physics: turn physics interpolation on (default true)." },
+        max_steps: { type: "number", description: "physics: physics steps per frame at most (default: from the project)." },
+        preset: { type: "string", description: "export: only this export preset, by name (default: every preset)." },
+        threshold: { type: "number", description: "origin: distance from the origin in metres that triggers a shift (default 2000)." },
         target: { ...targetProp, description: "settings: the hardware the recommended settings are for (desktop default, mobile, web, steamdeck, vr)." },
       },
     },

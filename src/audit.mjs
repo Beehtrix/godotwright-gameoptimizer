@@ -16,10 +16,11 @@ import { analyze as analyzeCanvas } from "./analyze/canvas.mjs";
 import { analyze as analyzePhysics } from "./analyze/physics.mjs";
 import { analyze as analyzeLoadTime } from "./analyze/loadtime.mjs";
 import { analyze as analyzeTargets } from "./analyze/targets.mjs";
+import { analyze as analyzeExport } from "./analyze/export.mjs";
 import { analyze as analyzeRuntime } from "./analyze/runtime.mjs";
 
 /** Rule families that see the whole project: each gets (project, ctx) and returns findings. */
-const FAMILIES = [analyzeAudio, analyzeMaterials, analyzeEnvironment, analyzeCanvas, analyzePhysics, analyzeLoadTime, analyzeTargets, analyzeRuntime];
+const FAMILIES = [analyzeAudio, analyzeMaterials, analyzeEnvironment, analyzeCanvas, analyzePhysics, analyzeLoadTime, analyzeTargets, analyzeRuntime, analyzeExport];
 export { TARGETS } from "./config.mjs";
 
 const SEVERITY = { high: 0, medium: 1, low: 2, info: 3 };
@@ -112,12 +113,15 @@ function score(c) {
   return Math.max(0, 100 - c.high * 12 - c.medium * 5 - c.low * 2);
 }
 
-const ORDER = ["install", "policy", "settings", "textures", "audio", "lods", "lights", "ranges", "instancing", "partition"];
+const ORDER = ["install", "policy", "settings", "physics", "export", "textures", "audio", "lods", "lights", "ranges", "instancing", "partition", "origin"];
 const STEP = {
   install: { title: "Install the runtime kit (quality tiers, governor, streamer, spawn queue, prewarm, probe)", risk: "safe" },
   policy: { title: "Culling rules for nodes that scripts create at run time (GOWorldPolicy)", risk: "visual-safe" },
   settings: { title: "Write the recommended project settings", risk: "safe" },
   textures: { title: "VRAM-compress and mipmap the textures used in 3D, then re-import", risk: "reimport" },
+  physics: { title: "Physics interpolation and a physics step cap, so motion stays smooth on fast screens and a slow step cannot snowball", risk: "gameplay" },
+  export: { title: "Export presets: the shader baker and binary scripts", risk: "safe" },
+  origin: { title: "Floating origin: GOOrigin shifts the world back when the player goes far from the origin", risk: "structural" },
   audio: { title: "Compress long WAV imports (music and ambience), then re-import", risk: "reimport" },
   lods: { title: "Turn on mesh LODs and shadow meshes for imported models, then re-import", risk: "reimport" },
   lights: { title: "Give omni and spot lights a distance fade", risk: "visual-safe" },
