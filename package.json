@@ -18,6 +18,7 @@
     "src",
     "runtime",
     "skills",
+    "plugins",
     "llms.txt",
     "AGENTS.md"
   ],
@@ -25,7 +26,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node test/run.mjs"
+    "test": "node test/run.mjs",
+    "version": "node scripts/sync-version.mjs && git add server.json plugins/gameoptimizer/.claude-plugin/plugin.json gemini-extension.json"
   },
   "repository": {
     "type": "git",

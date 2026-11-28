@@ -1,0 +1,23 @@
+{
+  "name": "godotwright-gameoptimizer",
+  "version": "0.2.0",
+  "description": "Makes Godot 4 games run faster, measured: an audit from the project files, a cost map of the open world, reversible fixes (streaming, instancing, visibility ranges, texture and audio memory, quality tiers) and benchmarks with screenshot comparison.",
+  "mcpServers": {
+    "gameoptimizer": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "github:laaielichter/godotwright-gameoptimizer",
+        "mcp"
+      ]
+    }
+  },
+  "contextFileName": "GEMINI.md",
+  "settings": [
+    {
+      "name": "Godot 4 program",
+      "description": "Path of the Godot 4 binary, only for measuring (bench, census, import). Leave empty to look for godot on the PATH.",
+      "envVar": "GODOT"
+    }
+  ]
+}
