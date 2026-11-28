@@ -229,7 +229,7 @@ optimizer_compare run=<step>            better / same / worse, picture same / ch
 | `optimizer_census` | `census` | Starts a scene (project or `--pack game.pck`), lets it build, counts the live tree and reports findings. For worlds built from code. |
 | `optimizer_textures` | `textures` | GPU memory per texture, largest first. |
 | `optimizer_fix` | `fix <name>` | `install`, `policy`, `settings`, `textures`, `lods`, `lights`, `ranges`, `instancing`, `partition`. `dry_run` supported. |
-| `optimizer_undo` | `undo [id]` | Takes a fix back; `--list` shows the journal. |
+| `optimizer_undo` | `undo [id] [project]` | Reverts a journal entry. Omit the ID to undo the latest entry; explicit IDs must be positive integers and exist in the journal. `--list` shows the journal. |
 | `optimizer_bench` | `bench` | Runs the game with the probe: percentiles, hitches with position and cause, monitors, screenshots. `stations` or `fly`. |
 | `optimizer_compare` | `compare <run>` | Baseline against a run, per metric, per station and per screenshot. Exit code 1 on a regression. |
 | `optimizer_import` | `import` | Godot's import, also on machines without a GPU. |

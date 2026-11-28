@@ -52,17 +52,38 @@ function parseArgs(argv, tool, command) {
       else {
         const v = eq > 0 ? a.slice(eq + 1) : argv[++i];
         if (v === undefined) throw new OptimizerError(`Option --${raw} needs a value.`);
+        if (command === "undo" && name === "id" && !/^\d+$/.test(v)) {
+            throw new OptimizerError(`--id must be a whole number (a journal entry), got "${v}".`);
+        }
         args[name] = def.type === "number" ? Number(v) : def.type === "array" ? v.split(",") : v;
       }
     } else pos.push(a);
   }
-  const names = POSITIONAL[command] ?? ["project"];
-  pos.forEach((v, i) => {
-    const name = names[i];
-    if (!name) throw new OptimizerError(`Unexpected argument "${v}".`);
-    if (name === "id" && !/^\d+$/.test(v)) args.project = v;
-    else args[name] = props[name]?.type === "number" ? Number(v) : v;
-  });
+  if (command === "undo") {
+    // Preserve the shorthand: undo <project>
+    if (pos.length === 1 && !/^\d+$/.test(pos[0])) {
+      args.project = pos[0];
+    } else {
+      if (pos.length > 2) {
+        throw new OptimizerError(`Unexpected argument "${pos[2]}".`);
+      }
+
+      if (pos.length > 0) {
+        if (!/^\d+$/.test(pos[0])) {
+          throw new OptimizerError(`ID must be a whole number (a journal entry), got "${pos[0]}".`);
+        }
+        args.id = Number(pos[0]);
+      }
+      if (pos.length > 1) args.project = pos[1];
+    }
+  } else {
+    const names = POSITIONAL[command] ?? ["project"];
+    pos.forEach((v, i) => {
+      const name = names[i];
+      if (!name) throw new OptimizerError(`Unexpected argument "${v}".`);
+      args[name] = props[name]?.type === "number" ? Number(v) : v;
+    });
+  }
   return { args, json };
 }
 

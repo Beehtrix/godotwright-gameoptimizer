@@ -2,6 +2,7 @@
 // call undoes it. Dry runs go through the same code and write nothing.
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, copyFileSync, unlinkSync } from "node:fs";
 import { join, dirname } from "node:path";
+import { OptimizerError } from "./project.mjs";
 
 const DIR = ".gameoptimizer";
 
@@ -74,10 +75,23 @@ export function journalEntries(project) {
 
 /** Undoes one journal entry (the last one by default). Later entries that touched the same files are refused. */
 export function undo(project, id) {
+  if (id !== undefined && (!Number.isSafeInteger(id) || id < 1)) {
+    throw new OptimizerError(`Invalid undo ID "${id}". Expected a positive integer.`);
+  }
+
   const entries = journalEntries(project).filter((e) => !e.undone);
-  if (entries.length === 0) return { undone: null, message: "Nothing to undo." };
-  const entry = id === undefined ? entries[entries.length - 1] : entries.find((e) => e.id === Number(id));
-  if (!entry) return { undone: null, message: `No journal entry ${id}. Entries: ${entries.map((e) => `${e.id} (${e.fix})`).join(", ")}` };
+  if (entries.length === 0) {
+    if (id !== undefined) throw new OptimizerError(`No journal entry ${id}.`);
+    return { undone: null, message: "Nothing to undo." };
+  }
+
+  const entry = id === undefined ? entries[entries.length - 1] : entries.find((e) => e.id === id);
+
+  if (!entry) {
+    throw new OptimizerError(
+      `No journal entry ${id}. Entries: ${entries.map((e) => `${e.id} (${e.fix})`).join(", ")}`
+    );
+  }
   const touched = new Set([...entry.changed, ...entry.created, ...entry.deleted]);
   const later = entries.filter((e) => e.id > entry.id && [...e.changed, ...e.created, ...e.deleted].some((p) => touched.has(p)));
   if (later.length) return { undone: null, message: `Entries ${later.map((e) => `${e.id} (${e.fix})`).join(", ")} changed the same files after entry ${entry.id}. Undo those first.` };

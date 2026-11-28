@@ -14,7 +14,7 @@ Start: `npx -y github:laaielichter/godotwright-gameoptimizer mcp` (MCP over stdi
 - optimizer_census: run the game (project or .pck), count the live tree, findings for worlds built from code.
 - optimizer_textures: GPU memory per texture.
 - optimizer_fix: install | policy | settings | textures | lods | lights | ranges | instancing | partition. dry_run supported.
-- optimizer_undo: take a fix back; every fix is journaled.
+- optimizer_undo: undo the latest journal entry or a specified positive integer ID; invalid and unknown IDs return errors.
 - optimizer_bench: run the game in Godot, measure frame times, hitches, draw calls, memory, screenshots.
 - optimizer_compare: before and after, per metric and per screenshot, with a verdict.
 - optimizer_import: import assets, also on machines without a GPU.
