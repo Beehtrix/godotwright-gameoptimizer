@@ -95,7 +95,7 @@ export const TOOLS = [
         target: targetProp,
       },
     },
-    annotations: { readOnlyHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     handler(a) {
       validateCellSize(a.cell_size);
       const r = audit(a.project ?? ".", { scene: a.scene, cellSize: a.cell_size, target: a.target });
@@ -121,7 +121,7 @@ export const TOOLS = [
         cells: { type: "boolean", description: "Also return every cell (can be thousands). Default false." },
       },
     },
-    annotations: { readOnlyHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     handler(a) {
       validateCellSize(a.cell_size);
       const project = new Project(a.project ?? ".");
@@ -173,6 +173,8 @@ export const TOOLS = [
         target: { ...targetProp, description: "settings: the hardware the recommended settings are for (desktop default, mobile, web, steamdeck, vr)." },
       },
     },
+    // Overwrites project files (journaled, so undo restores them); a second run with the same inputs changes nothing.
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     handler(a) {
       const def = FIXES[a.fix];
       if (!def) throw new OptimizerError(`Unknown fix "${a.fix}".`, `Fixes: ${Object.keys(FIXES).join(", ")}.`);
@@ -192,6 +194,8 @@ export const TOOLS = [
     title: "Undo a fix",
     description: "Restores the files a fix changed and removes the files it created. Without id: the last fix. With list: shows the journal and changes nothing.",
     inputSchema: { type: "object", properties: { project: projectProp, id: { type: "number", description: "Journal entry to undo (default: the last)." }, list: { type: "boolean", description: "Only list the journal." } } },
+    // Without id each call takes back one more entry, so it is not idempotent.
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     handler(a) {
       const project = new Project(a.project ?? ".");
       if (a.list) return { journal: journalEntries(project).map((e) => ({ id: e.id, fix: e.fix, time: e.time, changed: e.changed.length, created: e.created.length })) };
@@ -222,6 +226,8 @@ export const TOOLS = [
         godot: { type: "string", description: "Path of the Godot 4 binary (default: $GODOT, then PATH)." },
       },
     },
+    // Adds a report and screenshots under .gameoptimizer/ (a run with the same label replaces its own); every run measures anew.
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     async handler(a) {
       const r = await bench(a.project ?? ".", { scene: a.scene, label: a.label, frames: a.frames, warmup: a.warmup, mode: a.mode, tier: a.tier, resolution: a.resolution, renderer: a.renderer, headless: a.headless, route: a.route, reimport: a.reimport, godot: a.godot, fixedFps: a.fixed_fps });
       const rep = r.report;
@@ -265,7 +271,7 @@ export const TOOLS = [
         visual_limit: { type: "number", description: "A picture counts as changed when more than this percent of its pixels differ (default 2)." },
       },
     },
-    annotations: { readOnlyHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     handler(a) {
       return compare(new Project(a.project ?? "."), a.baseline ?? "baseline", a.run, { noise: a.noise ?? 5, visualLimit: a.visual_limit ?? 2 });
     },
@@ -289,7 +295,7 @@ export const TOOLS = [
         godot: { type: "string", description: "Path of the Godot 4 binary (default: $GODOT, then PATH)." },
       },
     },
-    annotations: { readOnlyHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async handler(a) {
       const r = await census({ project: a.project, pack: a.pack, scene: a.scene, seconds: a.seconds, frames: a.frames, headless: a.headless, label: a.label, godot: a.godot });
       const c = r.report;
@@ -316,7 +322,7 @@ export const TOOLS = [
     title: "Texture memory report",
     description: "Every texture with its size, import mode and estimated GPU memory, largest first, and the total. Use it to find what fills the VRAM budget.",
     inputSchema: { type: "object", properties: { project: projectProp, limit: { type: "number", description: "How many textures to list (default 30)." } } },
-    annotations: { readOnlyHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     handler(a) {
       const project = new Project(a.project ?? ".");
       const list = textureInventory(project).sort((x, y) => y.vram - x.vram);
@@ -334,6 +340,8 @@ export const TOOLS = [
     title: "Import the project's assets",
     description: "Runs Godot's import (what the editor does when it opens the project). Needed after the textures or lods fix and for a project that was never opened. Uses the CPU texture compressor, so it also finishes on machines without a GPU.",
     inputSchema: { type: "object", properties: { project: projectProp, godot: { type: "string", description: "Path of the Godot 4 binary." } } },
+    // Writes Godot's import cache, which is derived from the project's files.
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async handler(a) {
       const project = new Project(a.project ?? ".");
       return importProject(project, findGodot(a.godot));
@@ -344,7 +352,7 @@ export const TOOLS = [
     title: "Explain a finding or a technique",
     description: "What a finding means, why it costs performance in Godot, how the fix works and what to check afterwards. Pass a finding id from optimizer_audit (e.g. world/monolithic-scene) or a topic: streaming, instancing, visibility-ranges, quality-tiers, governor, shader-stutter, textures, shadows, occlusion, precision, physics, workflow.",
     inputSchema: { type: "object", required: ["topic"], properties: { topic: { type: "string", description: "Finding id or topic." } } },
-    annotations: { readOnlyHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     handler(a) {
       const key = String(a.topic).toLowerCase();
       const hit = EXPLAIN[key] ?? Object.entries(EXPLAIN).find(([k, v]) => v.findings?.some((f) => key.startsWith(f) || f === key) || key.includes(k))?.[1];
@@ -357,6 +365,8 @@ export const TOOLS = [
     title: "Write the demo open world",
     description: "Writes a heavy open-world Godot project to a folder: a 2 km map with forests, villages and street lights, built the unoptimized way. A safe place to try the tools; the numbers in the README come from it.",
     inputSchema: { type: "object", required: ["dir"], properties: { dir: { type: "string", description: "Folder to write the project to." }, trees: { type: "number" }, rocks: { type: "number" }, houses: { type: "number" }, lamps: { type: "number" }, fences: { type: "number" }, seed: { type: "number" }, extent: { type: "number", description: "Size of the map in metres (default 2000)." }, texture_size: { type: "number" }, procedural: { type: "boolean", description: "Build the world from a script at run time instead of a scene file (try optimizer_census on it)." }, force: { type: "boolean", description: "Overwrite an existing project there." } } },
+    // force overwrites an existing project; the same seed writes the same files.
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     handler(a) {
       return writeDemoWorld(a.dir, { trees: a.trees, rocks: a.rocks, houses: a.houses, lamps: a.lamps, fences: a.fences, seed: a.seed, extent: a.extent, textureSize: a.texture_size, force: a.force, procedural: a.procedural });
     },
