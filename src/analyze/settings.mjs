@@ -1,10 +1,12 @@
 // Project settings rules. Every path and default here was checked against the Godot 4.7 class reference.
+import { targetSettings, targetRenderer } from "./targets.mjs";
 
-/** Settings the `settings` fix writes: safe for any 3D project, no visible change unless noted. */
+/** Settings the `settings` fix writes: safe for any 3D project, no visible change unless noted. ctx.target adds the target's own. */
 export function recommendedSettings(project, ctx = {}) {
   const rec = [];
   const cur = (p) => project.setting(p);
   const is3d = ctx.is3d !== false;
+  const target = ctx.target ?? "desktop";
   const openWorld = !!ctx.openWorld;
   const want = (path, value, why, { when = true, visual = false } = {}) => {
     if (!when) return;
@@ -12,11 +14,14 @@ export function recommendedSettings(project, ctx = {}) {
     if (JSON.stringify(now) === JSON.stringify(value)) return;
     rec.push({ path, value, current: now === undefined ? null : now, why, visual });
   };
+  // Target settings apply to 2D games too: an Android export needs ETC2/ASTC whatever it draws.
+  for (const t of targetSettings(project, target)) want(t.path, t.value, t.why, { visual: t.visual });
   if (!is3d) return rec;
-  const rd = project.renderer !== "gl_compatibility";
-  want("rendering/occlusion_culling/use_occlusion_culling", true, "Occluders do nothing while this is off. It costs nothing without occluders, and lets baked ones hide what is behind buildings and terrain.", { when: cur("rendering/occlusion_culling/use_occlusion_culling") !== true });
+  const rd = targetRenderer(project, target) !== "gl_compatibility";
+  // The stock web templates are built without occlusion culling (no raycast module).
+  want("rendering/occlusion_culling/use_occlusion_culling", true, "Occluders do nothing while this is off. It costs nothing without occluders, and lets baked ones hide what is behind buildings and terrain.", { when: cur("rendering/occlusion_culling/use_occlusion_culling") !== true && target !== "web" });
   want("rendering/textures/vram_compression/import_s3tc_bptc", true, "Needed for VRAM-compressed textures on desktop.", { when: cur("rendering/textures/vram_compression/import_s3tc_bptc") !== true && ctx.exportsDesktop !== false });
-  want("rendering/textures/default_filters/anisotropic_filtering_level", 4, "16x anisotropic filtering: roads and ground stay sharp at grazing angles. Nearly free on desktop GPUs.", { when: (cur("rendering/textures/default_filters/anisotropic_filtering_level") ?? 2) < 3, visual: true });
+  want("rendering/textures/default_filters/anisotropic_filtering_level", 4, "16x anisotropic filtering: roads and ground stay sharp at grazing angles. Nearly free on desktop GPUs.", { when: (cur("rendering/textures/default_filters/anisotropic_filtering_level") ?? 2) < 3 && target !== "mobile", visual: true });
   want("rendering/anti_aliasing/quality/use_debanding", true, "Removes the banding in skies and fog gradients for almost nothing.", { when: rd && cur("rendering/anti_aliasing/quality/use_debanding") !== true, visual: true });
   want("physics/3d/run_on_separate_thread", true, "Physics steps on its own thread, off the main thread's frame time.", { when: cur("physics/3d/run_on_separate_thread") !== true && ctx.manyBodies });
   want("physics/3d/physics_engine", "Jolt Physics", "Jolt is several times faster than Godot Physics with many bodies and is the default for new projects.", { when: (cur("physics/3d/physics_engine") ?? "DEFAULT") === "DEFAULT" && ctx.manyBodies && versionAtLeast(project, 4, 4) });
