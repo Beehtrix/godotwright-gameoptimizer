@@ -87,6 +87,109 @@ test("dry run writes nothing; undo restores every byte", () => {
   }
 });
 
+
+test("undo rejects invalid and unknown IDs (#22)", async () => {
+  const d = demo();
+  try {
+    // Create one journal entry so we can verify invalid attempts don't undo it.
+    const fix = call("optimizer_fix", {
+      project: d.dir,
+      fix: "settings",
+    });
+    const entry = fix.journal;
+
+    assert.ok(entry);
+
+    // Invalid IDs must be rejected by the shared undo handler.
+    for (const id of ["abc", 1.5, 0, -5]) {
+      assert.throws(
+        () => call("optimizer_undo", { project: d.dir, id }),
+        /Invalid undo ID/
+      );
+    }
+
+    // A positive but nonexistent ID must also be rejected.
+    assert.throws(
+      () => call("optimizer_undo", { project: d.dir, id: 999 }),
+      /No journal entry 999/
+    );
+
+    // MCP must report invalid IDs as tool errors.
+    const mcpRes = await handle({
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: {
+        name: "optimizer_undo",
+        arguments: { project: d.dir, id: "abc" },
+      },
+    });
+    assert.equal(mcpRes.result.isError, true);
+    assert.match(mcpRes.result.content[0].text, /Invalid undo ID/);
+
+    // CLI must exit with code 2 for invalid and unknown IDs.
+    for (const args of [
+      ["undo", "abc", d.dir],
+      ["undo", "1.5", d.dir],
+      ["undo", "--id", "abc", d.dir],
+      ["undo", "999", d.dir],
+    ]) {
+      let err = "";
+      const origWrite = process.stderr.write.bind(process.stderr);
+      process.stderr.write = (chunk) => {
+        err += String(chunk);
+        return true;
+      };
+
+      let code;
+      try {
+        code = await cliMain(args);
+      } finally {
+        process.stderr.write = origWrite;
+      }
+
+      assert.equal(code, 2);
+      assert.match(err, /^error:/);
+    }
+
+    // All invalid attempts must leave the original entry available to undo.
+    const undone = call("optimizer_undo", {
+      project: d.dir,
+      id: entry.id,
+    });
+    assert.equal(undone.undone.id, entry.id);
+    // The project-only shorthand must still undo the latest entry.
+    const shorthandFix = call("optimizer_fix", {
+      project: d.dir,
+      fix: "textures",
+    });
+    assert.ok(shorthandFix.journal);
+    assert.equal(await cliMain(["undo", d.dir]), 0);
+
+    // The explicit ID + project form must also work.
+// The explicit ID + project form must also work.
+  const explicitFix = call("optimizer_fix", {
+    project: d.dir,
+    fix: "lights",
+  });
+  assert.ok(explicitFix.journal);
+
+  const entries = call("optimizer_undo", {
+    project: d.dir,
+    list: true,
+  }).journal;
+
+  const latestEntry = entries[entries.length - 1];
+
+  assert.equal(
+    await cliMain(["undo", String(latestEntry.id), d.dir]),
+    0
+  );
+  } finally {
+    d.cleanup();
+  }
+});
+
 test("instancing: every merged node becomes one instance at the same place", () => {
   const d = demo();
   try {

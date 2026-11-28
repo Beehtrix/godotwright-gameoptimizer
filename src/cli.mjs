@@ -56,15 +56,28 @@ function parseArgs(argv, tool, command) {
       }
     } else pos.push(a);
   }
-  const names = POSITIONAL[command] ?? ["project"];
-  pos.forEach((v, i) => {
-    const name = names[i];
-    if (!name) throw new OptimizerError(`Unexpected argument "${v}".`);
-    if (name === "id" && !/^\d+$/.test(v)) args.project = v;
-    else args[name] = props[name]?.type === "number" ? Number(v) : v;
-  });
+  if (command === "undo") {
+    // Preserve the shorthand: undo <project>
+    if (pos.length === 1 && !/^\d+$/.test(pos[0])) {
+      args.project = pos[0];
+    } else {
+      if (pos.length > 2) {
+        throw new OptimizerError(`Unexpected argument "${pos[2]}".`);
+      }
+
+      if (pos.length > 0) args.id = Number(pos[0]);
+      if (pos.length > 1) args.project = pos[1];
+    }
+  } else {
+    const names = POSITIONAL[command] ?? ["project"];
+    pos.forEach((v, i) => {
+      const name = names[i];
+      if (!name) throw new OptimizerError(`Unexpected argument "${v}".`);
+      args[name] = props[name]?.type === "number" ? Number(v) : v;
+    });
+  }
   return { args, json };
-}
+  }
 
 const sev = { high: "HIGH  ", medium: "MEDIUM", low: "LOW   ", info: "INFO  " };
 
