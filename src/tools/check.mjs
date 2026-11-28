@@ -1,17 +1,17 @@
 // optimizer_check: the audit, and the last benchmark when there is one, against budgets. For CI: exit code 1 when
-// a budget fails. Budgets come from gameoptimizer.json and the `budgets` input; a baseline of findings lets a
-// project with known debt fail only on what is new.
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+// a budget fails. Budgets come from gameoptimizer.json and the `budgets` input; a baseline of findings
+// (gameoptimizer.baseline.json, committed next to gameoptimizer.json) lets a project with known debt fail only on
+// what is new.
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Project, OptimizerError } from "../project.mjs";
 import { audit, worldScenes } from "../audit.mjs";
 import { World, summarize } from "../world.mjs";
 import { loadReport } from "../bench.mjs";
-import { loadConfig, checkBudgets, BUDGETS, TARGETS } from "../config.mjs";
+import { loadConfig, checkBudgets, budgetSchema, gitRoot, BUDGETS, TARGETS, BASELINE_FILE, LEGACY_BASELINE_FILE } from "../config.mjs";
 import { toSarif, findingKey } from "../sarif.mjs";
 import { VERSION } from "../version.mjs";
 
-const BASELINE = "audit-baseline.json";
 const stateDir = (project) => join(project.root, ".gameoptimizer");
 const round = (v) => (typeof v === "number" ? Math.round(v * 100) / 100 : v);
 const maxOf = (list) => {
@@ -93,26 +93,82 @@ function pickReport(project, run) {
   return list.length ? parse(join(dir, list[0].f)) : null;
 }
 
-function readBaseline(project) {
-  const file = join(stateDir(project), BASELINE);
-  if (!existsSync(file)) throw new OptimizerError(`No audit baseline at ${file}.`, "Run check with save_baseline (--save-baseline) once on the accepted state, then use new_only.");
-  try {
-    const data = JSON.parse(readFileSync(file, "utf8"));
-    return { file, keys: new Set(data.findings.map((f) => f.key)) };
-  } catch (e) {
-    throw new OptimizerError(`${file} is not an audit baseline: ${e.message}`, "Save it again with save_baseline.");
+const inside = (rel) => rel !== "" && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
+/** The real path of p (symbolic links resolved), also for a file that does not exist yet. */
+function real(p) {
+  const rest = [];
+  for (let base = p; ; ) {
+    try {
+      return join(realpathSync(base), ...rest);
+    } catch {
+      const up = dirname(base);
+      if (up === base) return p;
+      rest.unshift(basename(base));
+      base = up;
+    }
   }
 }
 
-function writeBaseline(project, findings) {
-  const dir = stateDir(project);
-  mkdirSync(dir, { recursive: true });
-  if (!existsSync(join(dir, ".gdignore"))) writeFileSync(join(dir, ".gdignore"), "");
-  // Sorted and without a timestamp, so a committed baseline only changes when the findings do.
-  const list = findings.map((f) => ({ key: findingKey(f), id: f.id, severity: f.severity, title: f.title })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-  const file = join(dir, BASELINE);
-  writeFileSync(file, JSON.stringify({ tool: "godotwright-gameoptimizer", version: VERSION, findings: list }, null, 1) + "\n");
+/** The baseline_file input as an absolute path inside the project (a project-relative, res:// or absolute path). */
+function chosenBaseline(project, v) {
+  if (v === undefined) return null;
+  if (typeof v !== "string" || !v.trim()) throw new OptimizerError(`baseline_file must be a path inside the project, got ${JSON.stringify(v)}.`);
+  const file = isAbsolute(v) ? resolve(v) : resolve(project.root, v.replace(/^res:\/\//, ""));
+  if (!inside(relative(real(project.root), real(file)))) {
+    throw new OptimizerError(`baseline_file ${file} is not inside the project ${project.root}.`, `The baseline is part of the project: give a path from the project root, such as ${BASELINE_FILE} (the default).`);
+  }
+  if (existsSync(file) && statSync(file).isDirectory()) throw new OptimizerError(`baseline_file ${file} is a folder.`, `Name the file, such as ${BASELINE_FILE}.`);
   return file;
+}
+
+/** The baseline to read: the chosen file, else gameoptimizer.baseline.json, else the old .gameoptimizer/audit-baseline.json. */
+function baselineToRead(project, chosen) {
+  if (chosen) return chosen;
+  const file = join(project.root, BASELINE_FILE);
+  const legacy = join(project.root, LEGACY_BASELINE_FILE);
+  return !existsSync(file) && existsSync(legacy) ? legacy : file;
+}
+
+function readBaseline(file) {
+  if (!existsSync(file)) throw new OptimizerError(`No audit baseline at ${file}.`, `Run check with save_baseline (--save-baseline) once on the accepted state and commit ${basename(file)}, then use new_only.`);
+  let data;
+  try {
+    data = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  } catch (e) {
+    throw new OptimizerError(`${file} is not an audit baseline: ${e.message}`, "Save it again with save_baseline.");
+  }
+  if (!Array.isArray(data?.findings)) throw new OptimizerError(`${file} is not an audit baseline: it has no "findings" list.`, "Save it again with save_baseline.");
+  return { file, keys: new Set(data.findings.map((f) => f?.key).filter((k) => typeof k === "string")) };
+}
+
+/** Writes the baseline (sorted, no timestamp, so a committed file only changes when the findings do). */
+function writeBaseline(file, findings) {
+  const list = findings.map((f) => ({ key: findingKey(f), id: f.id, severity: f.severity, title: f.title })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const text = JSON.stringify({ tool: "godotwright-gameoptimizer", version: VERSION, findings: list }, null, 1) + "\n";
+  let old = null;
+  try {
+    old = readFileSync(file, "utf8");
+  } catch {
+    /* a new file */
+  }
+  if (old !== text) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text);
+  }
+  return file;
+}
+
+/**
+ * The folder the SARIF URIs are relative to and the project's path from it. Default: the git repository the
+ * project is in (code scanning resolves URIs from the repository root), else the project. sarif_root "" means the
+ * project root; another value is a folder relative to the current one that holds the project.
+ */
+function sarifBase(project, v) {
+  if (v !== undefined && typeof v !== "string") throw new OptimizerError(`sarif_root must be a folder, got ${JSON.stringify(v)}.`);
+  const root = v === undefined ? (gitRoot(project.root) ?? project.root) : v === "" ? project.root : resolve(v);
+  const rel = relative(real(root), real(project.root));
+  if (rel !== "" && !inside(rel)) throw new OptimizerError(`sarif_root ${root} does not hold the project ${project.root}.`, 'Pass the folder that code scanning checks out (the repository root), or "" for paths from the project root.');
+  return { root, prefix: rel.split(sep).join("/") };
 }
 
 const countOf = (list) => {
@@ -126,7 +182,9 @@ export function check(a = {}) {
   const config = loadConfig(project);
   const budgets = { ...(config.budgets ?? {}), ...inputBudgets(a.budgets) };
   for (const k of Object.keys(budgets)) if (budgets[k] === null) delete budgets[k];
-  const baseline = a.new_only ? readBaseline(project) : null;
+  const chosen = chosenBaseline(project, a.baseline_file);
+  const sarif = a.sarif ? sarifBase(project, a.sarif_root) : null;
+  const baseline = a.new_only ? readBaseline(baselineToRead(project, chosen)) : null;
 
   const r = audit(project, { target: a.target });
   const fresh = baseline ? r.findings.filter((f) => !baseline.keys.has(findingKey(f))) : null;
@@ -146,13 +204,16 @@ export function check(a = {}) {
   const report = measured ? pickReport(project, a.run) : null;
   const rows = names.map((name) => {
     const limit = budgets[name];
+    // A measured budget that has no number is skipped, or with require_measured fails: a CI job that forgot to
+    // run the benchmark (or ran it headless) must not pass.
+    const unjudged = (reason) => (a.require_measured && name in MEASURED ? { budget: name, value: null, limit, passed: false, reason: `${reason} (require_measured)` } : { budget: name, value: null, limit, skipped: true, reason });
     let value;
     if (name in STATIC) value = STATIC[name](r, counts, ctx);
     else if (!report) value = skip("no benchmark report: run optimizer_bench (--label baseline) first, or pass run");
     else if (!(report.report.frames > 0)) value = skip(`the report ${basename(report.file)} measured no frames`);
     else value = MEASURED[name](report.report);
-    if (value instanceof Skip) return { budget: name, value: null, limit, skipped: true, reason: value.reason };
-    if (typeof value !== "number") return { budget: name, value: null, limit, skipped: true, reason: report && name in MEASURED ? `the report ${basename(report.file)} has no value for it` : "the audit has no value for it" };
+    if (value instanceof Skip) return unjudged(value.reason);
+    if (typeof value !== "number") return unjudged(report && name in MEASURED ? `the report ${basename(report.file)} has no value for it` : "the audit has no value for it");
     const passed = name.endsWith("_min") ? value >= limit : value <= limit;
     return { budget: name, value: round(value), limit, passed };
   });
@@ -170,13 +231,14 @@ export function check(a = {}) {
     out.baseline_file = baseline.file;
   }
   if (r.ignored) out.ignored = r.ignored.length;
-  if (a.sarif) {
+  if (sarif) {
     const file = resolve(a.sarif);
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify(toSarif(r, { version: VERSION, known: baseline?.keys }), null, 1) + "\n");
+    writeFileSync(file, JSON.stringify(toSarif(r, { version: VERSION, known: baseline?.keys, prefix: sarif.prefix }), null, 1) + "\n");
     out.sarif_file = file;
+    out.sarif_root = sarif.root;
   }
-  if (a.save_baseline) out.baseline_file = writeBaseline(project, r.findings);
+  if (a.save_baseline) out.baseline_file = writeBaseline(chosen ?? join(project.root, BASELINE_FILE), r.findings);
   if (!rows.length) out.note = 'No budgets set: add "budgets" to gameoptimizer.json or pass budgets.';
   return out;
 }
@@ -191,7 +253,7 @@ export function checkText(r) {
   const summary = r.budgets.length ? `${failed} of ${r.budgets.length} budgets failed${skipped ? `, ${skipped} skipped` : ""}` : "no budgets";
   const L = [`check ${r.passed ? "PASSED" : "FAILED"}: ${summary}   (target ${r.target}, score ${r.score}/100${r.run ? `, run ${r.run}` : ""})`];
   if (r.budgets.length) {
-    const rows = r.budgets.map((b) => [b.budget, fmt(b.value), `${b.budget.endsWith("_min") ? ">=" : "<="} ${fmt(b.limit)}`, b.skipped ? `skipped: ${b.reason}` : b.passed ? "pass" : "FAIL"]);
+    const rows = r.budgets.map((b) => [b.budget, fmt(b.value), `${b.budget.endsWith("_min") ? ">=" : "<="} ${fmt(b.limit)}`, b.skipped ? `skipped: ${b.reason}` : b.passed ? "pass" : b.reason ? `FAIL: ${b.reason}` : "FAIL"]);
     const w = [0, 1, 2].map((i) => Math.max(["budget", "value", "limit"][i].length, ...rows.map((x) => x[i].length)));
     L.push("", `  ${"budget".padEnd(w[0])}  ${"value".padStart(w[1])}  ${"limit".padEnd(w[2])}  result`);
     for (const x of rows) L.push(`  ${x[0].padEnd(w[0])}  ${x[1].padStart(w[1])}  ${x[2].padEnd(w[2])}  ${x[3]}`);
@@ -202,20 +264,20 @@ export function checkText(r) {
     L.push(`new since the baseline: ${r.new_findings.length}`);
     for (const f of r.new_findings) L.push(`  ${sev[f.severity] ?? f.severity} ${f.title}   [${f.id}]${f.scene ? ` ${f.scene}` : ""}`);
   }
-  if (r.sarif_file) L.push(`sarif: ${r.sarif_file}`);
+  if (r.sarif_file) L.push(`sarif: ${r.sarif_file}${r.sarif_root ? ` (paths from ${r.sarif_root})` : ""}`);
   if (r.baseline_file) L.push(`baseline: ${r.baseline_file}`);
   if (r.note) L.push("", r.note);
   return L.join("\n");
 }
 
-const budgetProps = Object.fromEntries(Object.entries(BUDGETS).map(([k, d]) => [k, { type: ["number", "null"], description: d }]));
+const budgetProps = Object.fromEntries(Object.keys(BUDGETS).map((k) => [k, { ...budgetSchema(k), type: ["number", "null"] }]));
 
 export const TOOLS = [
   {
     name: "optimizer_check",
     title: "Check the project against budgets (CI)",
     description:
-      "For CI and pull requests: runs the audit (and reads the last benchmark report, when budgets need measured numbers) and judges each budget pass or fail. Budgets come from gameoptimizer.json at the project root (\"budgets\", \"ignore\", \"target\"), overridden by the budgets input. Static budgets need no Godot: score_min, high_max, medium_max, findings_max, texture_vram_mb_max, view_triangles_max, view_draws_max, scene_nodes_max. Measured budgets read an optimizer_bench report: frame_ms_p50_max, frame_ms_p99_max, hitches_max, draw_calls_max, video_mem_mb_max, nodes_max; without a report they are skipped, never passed. save_baseline records today's findings so new_only fails only on new ones; sarif writes a SARIF 2.1.0 file for code scanning. The command exits 1 when a budget fails.",
+      "For CI and pull requests: runs the audit (and reads the last benchmark report, when budgets need measured numbers) and judges each budget pass or fail. Budgets come from gameoptimizer.json at the project root (\"budgets\", \"ignore\", \"target\"), overridden by the budgets input. Static budgets need no Godot: score_min, high_max, medium_max, findings_max, texture_vram_mb_max, view_triangles_max, view_draws_max, scene_nodes_max. Measured budgets read an optimizer_bench report: frame_ms_p50_max, frame_ms_p99_max, hitches_max, draw_calls_max, video_mem_mb_max, nodes_max; without a report (or with the zeros of a headless run) they are skipped, never passed, and with require_measured they fail. save_baseline records today's findings in gameoptimizer.baseline.json next to gameoptimizer.json (commit both) so new_only fails only on new ones; sarif writes a SARIF 2.1.0 file for code scanning, with paths from the git repository root. The command exits 1 when a budget fails.",
     inputSchema: {
       type: "object",
       properties: {
@@ -223,9 +285,12 @@ export const TOOLS = [
         target: { type: "string", enum: TARGETS, description: "Hardware the game ships on (desktop, mobile, web, steamdeck, vr). Default: `target` in gameoptimizer.json, else desktop." },
         budgets: { type: "object", properties: budgetProps, additionalProperties: false, description: 'Budgets that override gameoptimizer.json; null drops one. On the command line: --budgets high_max=0,score_min=80 or a JSON object.' },
         run: { type: "string", description: 'Benchmark report for the measured budgets: a label or a .json file. Default: "baseline" if it exists, else the newest report.' },
-        save_baseline: { type: "boolean", description: "Write the current findings to .gameoptimizer/audit-baseline.json (commit it to share it with CI)." },
+        require_measured: { type: "boolean", description: "A measured budget that cannot be judged (no benchmark report, a report without frames or without the number, the 0 draw calls or video memory of a headless run) fails instead of being skipped: for a CI job that must benchmark." },
+        save_baseline: { type: "boolean", description: "Write the current findings to gameoptimizer.baseline.json at the project root, next to gameoptimizer.json (or to baseline_file). Commit it: CI reads it with new_only." },
         new_only: { type: "boolean", description: "The findings budgets (high_max, medium_max, findings_max) count only findings that are not in the saved baseline; they are listed as new_findings." },
+        baseline_file: { type: "string", description: "Baseline to read with new_only and write with save_baseline: a path inside the project, from the project root. Default: gameoptimizer.baseline.json (while it does not exist, an older .gameoptimizer/audit-baseline.json is read)." },
         sarif: { type: "string", description: "Also write the findings as SARIF 2.1.0 to this file (relative to the current folder)." },
+        sarif_root: { type: "string", description: 'Folder the SARIF paths are relative to: the root of the repository that code scanning checks out, relative to the current folder. Default: the nearest folder at or above the project with a .git folder or file, else the project. "" gives paths from the project root.' },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },

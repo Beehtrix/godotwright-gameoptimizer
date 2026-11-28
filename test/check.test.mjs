@@ -339,9 +339,9 @@ test("check: save_baseline, then new_only counts only new findings", async () =>
     assert.match(c.err, /No audit baseline/);
 
     const saved = call("optimizer_check", { project: t.dir, save_baseline: true });
-    const file = join(t.dir, ".gameoptimizer", "audit-baseline.json");
+    const file = join(t.dir, "gameoptimizer.baseline.json");
     assert.equal(saved.baseline_file, file);
-    assert.ok(existsSync(join(t.dir, ".gameoptimizer", ".gdignore")));
+    assert.ok(!existsSync(join(t.dir, ".gameoptimizer")), "the baseline is committed with the config, not kept in the state folder");
     const base = JSON.parse(readFileSync(file, "utf8"));
     const keys = base.findings.map((f) => f.key);
     assert.deepEqual(keys, [...keys].sort());

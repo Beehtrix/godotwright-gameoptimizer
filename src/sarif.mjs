@@ -1,5 +1,8 @@
 // SARIF 2.1.0 from an audit, for code scanning (GitHub, GitLab, Azure DevOps): one rule per finding id, one
 // result per place a finding names, and a fingerprint per result that stays the same while the finding does.
+// Code scanning reads a relative URI from the root of the repository, so when the Godot project is a folder of the
+// repository its path goes in front of every URI (`prefix`). Fingerprints stay project-relative: moving the
+// project inside the repository, or another prefix, keeps every result's identity.
 import { createHash } from "node:crypto";
 import { VERSION } from "./version.mjs";
 
@@ -21,6 +24,12 @@ export function findingKey(f) {
 
 const hash = (s) => createHash("sha256").update(s).digest("hex").slice(0, 32);
 const uriOf = (path) => path.split("/").map(encodeURIComponent).join("/");
+
+/** A folder path as a URI prefix: forward slashes, no "./" or "/" around it, "" for none. */
+export function uriPrefix(prefix) {
+  if (prefix === undefined || prefix === null) return "";
+  return String(prefix).replace(/\\/g, "/").split("/").filter((s) => s && s !== ".").join("/");
+}
 
 /** "key: value" for the plain fields of an evidence entry other than where it is. */
 function describe(e) {
@@ -62,10 +71,13 @@ function message(f, notes) {
 
 /**
  * The SARIF log of an audit result. Options: version (of this tool), known: a Set of findingKey values from an
- * earlier run, which sets each result's baselineState to "new" or "unchanged".
+ * earlier run, which sets each result's baselineState to "new" or "unchanged", and prefix: the project's folder
+ * from the root that code scanning resolves URIs against ("game", or "" when the project is that root).
  */
-export function toSarif(audit, { version = VERSION, known } = {}) {
+export function toSarif(audit, { version = VERSION, known, prefix } = {}) {
   const findings = audit.findings ?? [];
+  const pre = uriPrefix(prefix);
+  const at = (path) => uriOf(pre ? `${pre}/${path}` : path);
   const byId = new Map();
   for (const f of findings) {
     const r = byId.get(f.id);
@@ -100,7 +112,7 @@ export function toSarif(audit, { version = VERSION, known } = {}) {
         ruleIndex: index.get(f.id),
         level: LEVEL[f.severity] ?? "note",
         message: { text: message(f, p.notes) },
-        locations: [{ physicalLocation: { artifactLocation: { uri: uriOf(p.path), uriBaseId: "%SRCROOT%" }, ...(p.line ? { region: { startLine: p.line } } : {}) } }],
+        locations: [{ physicalLocation: { artifactLocation: { uri: at(p.path), uriBaseId: "%SRCROOT%" }, ...(p.line ? { region: { startLine: p.line } } : {}) } }],
         partialFingerprints: { "gameoptimizer/v1": print },
         ...(known ? { baselineState: known.has(key) ? "unchanged" : "new" } : {}),
         properties: { severity: f.severity, ...(f.scene ? { scene: f.scene } : {}) },

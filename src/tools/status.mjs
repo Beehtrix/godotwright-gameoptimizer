@@ -1,12 +1,12 @@
 // optimizer_status: where a project stands in the loop (audit, baseline, fix, measure, keep or undo) and the one
 // call to make next. Reads files only; with probe_godot it also asks the Godot binary for its version.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, dirname, relative } from "node:path";
 import { Project } from "../project.mjs";
 import { findGodot, runProcess, compare } from "../bench.mjs";
 import { journalEntries, Transaction } from "../journal.mjs";
 import { fixInstall, RUNTIME_DIR } from "../fix/install.mjs";
-import { loadConfig } from "../config.mjs";
+import { loadConfig, gitRoot, BASELINE_FILE, LEGACY_BASELINE_FILE } from "../config.mjs";
 import { benchRuns, projectProp } from "./history.mjs";
 
 const KIT = "addons/gameoptimizer/";
@@ -43,33 +43,114 @@ function policyState(project) {
   return out;
 }
 
-const globRe = (g) => new RegExp("^" + g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*\/|\*\*|\*|\?/g, (m) => (m === "?" ? "[^/]" : m === "*" ? "[^/]*" : m === "**/" ? "(?:.*/)?" : ".*")) + "$");
+const reEscape = (c) => c.replace(/[.+^${}()|[\]\\*?]/g, "\\$&");
 
-/** Whether git ignores <project>/.gameoptimizer: the .gitignore files from the repository root down, last match wins. */
-export function gitignored(root) {
-  const dirs = [];
-  for (let dir = root; ; dir = dirname(dir)) {
-    dirs.unshift(dir);
-    if (existsSync(join(dir, ".git")) || dirname(dir) === dir) break;
+/** A gitignore glob as a regular expression: * and ? stay inside a folder, ** crosses folders, [a-z] and [!a-z]. */
+function gitGlob(p) {
+  let re = "";
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === "\\" && i + 1 < p.length) re += reEscape(p[++i]);
+    else if (c === "?") re += "[^/]";
+    else if (c === "*") {
+      let n = 1;
+      while (p[i + n] === "*") n++;
+      const whole = n > 1 && (i === 0 || p[i - 1] === "/");
+      if (whole && p[i + n] === "/") (re += "(?:.*/)?"), (i += n); // "**/": zero or more folders
+      else if (whole && i + n === p.length) (re += ".*"), (i += n - 1); // a trailing "/**": everything inside
+      else (re += "[^/]*"), (i += n - 1); // any other run of * is one *
+    } else if (c === "[") {
+      let j = i + 1;
+      if (p[j] === "!" || p[j] === "^") j++;
+      if (p[j] === "]") j++;
+      const end = p.indexOf("]", j);
+      if (end < 0) re += "\\[";
+      else {
+        const body = p.slice(i + 1, end).replace(/^[!^]/, "^").replace(/\\/g, "\\\\");
+        re += `[${body}]`;
+        i = end;
+      }
+    } else re += reEscape(c);
   }
-  let ignored = false;
-  for (const dir of dirs) {
-    const file = join(dir, ".gitignore");
-    if (!existsSync(file)) continue;
-    const rel = relative(dir, root).replace(/\\/g, "/");
-    const path = rel ? `${rel}/.gameoptimizer` : ".gameoptimizer";
-    for (const raw of readFileSync(file, "utf8").split(/\r?\n/)) {
-      let p = raw.trim();
-      if (!p || p.startsWith("#")) continue;
-      const negate = p.startsWith("!");
-      if (negate) p = p.slice(1);
-      p = p.replace(/\/+$/, "");
-      // A pattern with a slash is relative to its .gitignore; one without matches the name at any depth.
-      const hit = p.includes("/") ? globRe(p.replace(/^\//, "")).test(path) : globRe(p).test(".gameoptimizer");
-      if (hit) ignored = !negate;
+  try {
+    return new RegExp(`^${re}$`);
+  } catch {
+    return /(?!)/; // a class git would refuse too ([z-a]): it matches nothing
+  }
+}
+
+/** The rules of an ignore file: {re, negate, dirOnly, anchored}, in order. */
+function ignoreRules(file) {
+  let text;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return [];
+  }
+  const rules = [];
+  for (const raw of text.split(/\r?\n/)) {
+    let p = raw.replace(/(?<!\\)\s+$/, "");
+    if (!p || p.startsWith("#")) continue;
+    const negate = p.startsWith("!");
+    if (negate) p = p.slice(1);
+    const dirOnly = p.endsWith("/");
+    p = p.replace(/\/+$/, "");
+    if (!p) continue;
+    // A slash at the start or in the middle ties the pattern to the folder of its file; without one it matches
+    // the name at any depth below it.
+    const anchored = p.includes("/");
+    rules.push({ re: gitGlob(p.replace(/^\//, "")), negate, dirOnly, anchored });
+  }
+  return rules;
+}
+
+/**
+ * Whether git ignores <root>/<name> (`dir`: whether it is a folder): .git/info/exclude, then the .gitignore files
+ * from the repository root down, the last matching rule wins; a folder above it that is ignored ignores it too, as
+ * git does not look inside an ignored folder. Without a repository every .gitignore above the project counts.
+ */
+export function gitignored(root, name = ".gameoptimizer", dir = true) {
+  const repo = gitRoot(root);
+  let top = root;
+  while (!repo && dirname(top) !== top) top = dirname(top);
+  const base = repo ?? top;
+  const parts = relative(base, join(root, name)).replace(/\\/g, "/").split("/").filter(Boolean);
+  const files = new Map(); // folder (relative to base) -> rules of its .gitignore
+  const rulesOf = (folder) => {
+    if (!files.has(folder)) files.set(folder, ignoreRules(join(base, folder, ".gitignore")));
+    return files.get(folder);
+  };
+  let exclude = [];
+  if (repo) {
+    try {
+      if (statSync(join(repo, ".git")).isDirectory()) exclude = ignoreRules(join(repo, ".git", "info", "exclude"));
+    } catch {
+      /* no exclude file */
     }
   }
-  return ignored;
+  for (let k = 1; k <= parts.length; k++) {
+    const path = parts.slice(0, k);
+    const isDir = k < parts.length || dir;
+    let ignored = false;
+    const apply = (rules, from) => {
+      const rel = path.slice(from).join("/");
+      for (const r of rules) {
+        if (r.dirOnly && !isDir) continue;
+        if (r.re.test(r.anchored ? rel : path[path.length - 1])) ignored = !r.negate;
+      }
+    };
+    apply(exclude, 0);
+    for (let j = 0; j < k; j++) apply(rulesOf(path.slice(0, j).join("/")), j);
+    if (ignored) return true;
+  }
+  return false;
+}
+
+/** The findings baseline of optimizer_check, when there is one: its file, and whether git would leave it out. */
+function findingsBaseline(project) {
+  if (existsSync(join(project.root, BASELINE_FILE))) return { file: BASELINE_FILE, gitignored: gitignored(project.root, BASELINE_FILE, false) };
+  if (existsSync(join(project.root, LEGACY_BASELINE_FILE))) return { file: LEGACY_BASELINE_FILE, legacy: true };
+  return null;
 }
 
 async function godotState(explicit, probe) {
@@ -170,6 +251,7 @@ export async function status(a = {}) {
     bench: runs.map((r) => (r.report ? { label: r.label, time: r.time, p50: r.report.frame_ms?.p50 ?? null, p99: r.report.frame_ms?.p99 ?? null, hitches: r.report.hitch_count ?? null } : { label: r.label, time: r.time, error: r.error })),
     baseline: runs.some((r) => r.label === "baseline" && r.report),
     gitignored: gitignored(project.root),
+    findings_baseline: findingsBaseline(project),
   };
   // The newest run judged against the baseline, when nothing changed since it ran.
   const last = runs[runs.length - 1];
@@ -184,7 +266,10 @@ export async function status(a = {}) {
   const engine = /^(\d+)\.(\d+)/.exec(godot.version ?? "");
   const want = /^(\d+)\.(\d+)/.exec(project.engineVersion ?? "");
   if (engine && want && Number(engine[1]) * 1000 + Number(engine[2]) < Number(want[1]) * 1000 + Number(want[2])) notes.push(`Godot ${engine[1]}.${engine[2]} is older than the ${project.engineVersion} the project was saved with: runs may fail on newer features.`);
-  if (!s.gitignored && (runs.length || journal.length)) notes.push("Add .gameoptimizer/ to .gitignore: it holds journal backups, routes, reports and screenshots.");
+  if (!s.gitignored && (runs.length || journal.length)) notes.push(`Add .gameoptimizer/ to .gitignore: it holds journal backups, routes, reports and screenshots. Commit gameoptimizer.json and ${BASELINE_FILE} instead, at the project root.`);
+  const fb = s.findings_baseline;
+  if (fb?.gitignored) notes.push(`${BASELINE_FILE} is ignored by git, so CI does not get it and new_only fails there: add !${BASELINE_FILE} to .gitignore and commit it.`);
+  if (fb?.legacy) notes.push(`The findings baseline is in ${LEGACY_BASELINE_FILE}, inside the state folder that git leaves out: optimizer_check with save_baseline writes it to ${BASELINE_FILE} at the project root; commit that file.`);
   s.next = nextStep(s, project, runs, journal);
   if (notes.length) s.notes = notes;
   return s;
@@ -201,7 +286,8 @@ function text(r) {
   const runs = r.bench.slice(-5).map((b) => (b.error ? `${b.label} (unreadable)` : `${b.label} p50 ${b.p50} ms, p99 ${b.p99} ms, ${b.hitches} hitches`));
   L.push(`  bench:    ${r.bench.length ? `${r.bench.length} run${r.bench.length === 1 ? "" : "s"}${r.bench.length > 5 ? ", the last 5" : ""}: ${runs.join("; ")}` : "no runs"}${r.baseline ? "" : "; no baseline"}`);
   if (r.last_compare) L.push(`  compare:  ${r.last_compare.run} against baseline: ${r.last_compare.verdict}`);
-  L.push(`  git:      .gameoptimizer ${r.gitignored ? "is" : "is not"} in .gitignore`);
+  const fb = r.findings_baseline;
+  L.push(`  git:      .gameoptimizer ${r.gitignored ? "is" : "is not"} in .gitignore${fb ? `; findings baseline ${fb.file}${fb.legacy ? " (the old place)" : fb.gitignored ? " is ignored too" : ""}` : ""}`);
   for (const n of r.notes ?? []) L.push(`note: ${n}`);
   L.push("", `next: ${r.next.tool} ${JSON.stringify(Object.fromEntries(Object.entries(r.next.args).filter(([key]) => key !== "project")))}`, `  ${r.next.why}`, `  ${r.next.cli}`);
   if (r.next.then) L.push(`  then: ${r.next.then.tool} ${JSON.stringify(Object.fromEntries(Object.entries(r.next.then.args).filter(([key]) => key !== "project")))}`);
@@ -213,7 +299,7 @@ export const TOOLS = [
     name: "optimizer_status",
     title: "Where the project stands in the loop",
     description:
-      "Where am I: the project (name, engine, renderer, main scene, target), whether Godot is found (probe_godot also runs it for its version), whether the runtime kit in addons/gameoptimizer is installed and the same as this optimizer's (files changed or missing, autoloads not registered), the GOWorldPolicy state, the fixes in the journal, the benchmark runs with p50, p99 and hitches, whether a baseline exists and .gameoptimizer is in .gitignore. Ends with next: the one call to make now, as a ready tool call with the reason (e.g. optimizer_bench baseline, optimizer_bench and optimizer_compare after a fix, optimizer_undo after a regression, optimizer_fix install for an old kit). Reads files only; call it at the start of a session or when unsure what comes next.",
+      "Where am I: the project (name, engine, renderer, main scene, target), whether Godot is found (probe_godot also runs it for its version), whether the runtime kit in addons/gameoptimizer is installed and the same as this optimizer's (files changed or missing, autoloads not registered), the GOWorldPolicy state, the fixes in the journal, the benchmark runs with p50, p99 and hitches, whether a baseline exists, whether .gameoptimizer is in .gitignore and the findings baseline (gameoptimizer.baseline.json) is not. Ends with next: the one call to make now, as a ready tool call with the reason (e.g. optimizer_bench baseline, optimizer_bench and optimizer_compare after a fix, optimizer_undo after a regression, optimizer_fix install for an old kit). Reads files only; call it at the start of a session or when unsure what comes next.",
     inputSchema: {
       type: "object",
       properties: {
