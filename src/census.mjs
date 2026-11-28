@@ -2,7 +2,7 @@
 // is really in the tree. This is how worlds that are built from code, and games that only exist as a pack, get the
 // same findings as a scene file does.
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
-import { join, resolve, dirname } from "node:path";
+import { join, resolve, dirname, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { OptimizerError, findProjectRoot } from "./project.mjs";
@@ -16,6 +16,7 @@ export async function census(options = {}) {
   const godot = findGodot(options.godot);
   const args = [];
   let stateDir;
+  let scene = options.scene ? String(options.scene) : null;
   if (options.pack) {
     const pack = resolve(options.pack);
     if (!existsSync(pack)) throw new OptimizerError(`Pack not found: ${pack}`, "Pass the .pck of the exported game as `pack`.");
@@ -25,6 +26,13 @@ export async function census(options = {}) {
     const root = findProjectRoot(options.project ?? ".");
     args.push("--path", root);
     stateDir = join(root, ".gameoptimizer");
+    if (scene) {
+      // An absolute path (what a file listing gives) or a path relative to the project, as bench takes it.
+      const project = new Project(root);
+      const rel = project.rel(scene);
+      if (rel.startsWith("..") || isAbsolute(rel) || !project.exists(rel)) throw new OptimizerError(`Scene not found in the project: ${scene}`, `Pass a scene inside ${root}, as res://path.tscn or a path relative to the project.`);
+      scene = `res://${rel}`;
+    }
     // A project that was never opened has no imported assets: its scenes cannot load yet.
     if (options.reimport || !existsSync(join(root, ".godot", "imported"))) await importProject(new Project(root), godot);
   }
@@ -36,7 +44,8 @@ export async function census(options = {}) {
   if (options.renderer) args.push("--rendering-method", options.renderer);
   if (options.resolution) args.push("--resolution", options.resolution);
   args.push("-s", CENSUS_SCRIPT, "--", `--go-census=${out}`, `--go-seconds=${options.seconds ?? 20}`, `--go-frames=${options.frames ?? 120}`);
-  if (options.scene) args.push(`--go-scene=${options.scene.startsWith("res://") ? options.scene : "res://" + options.scene}`);
+  // In a pack only res:// paths mean anything.
+  if (scene) args.push(`--go-scene=${scene.startsWith("res://") ? scene : "res://" + scene.replace(/\\/g, "/").replace(/^\/+/, "")}`);
   const [cmd, full] = wrapDisplay(godot, args, options.headless);
   const r = await runProcess(cmd, full, { timeoutMs: options.timeoutMs ?? Math.max(300_000, (options.seconds ?? 20) * 4000) });
   if (!existsSync(out)) {
@@ -126,7 +135,8 @@ export function analyzeCensus(c) {
       category: "memory",
       title: `${Math.round(T.uncompressed_large_mb)} MB of textures in use are not GPU-compressed (${T.uncompressed_large} textures)`,
       detail: `Uncompressed textures take 4 bytes per pixel in VRAM; block compression takes 0.5 to 1. ${runtime >= 16 ? `${Math.round(runtime)} MB of that is made at run time (ImageTexture.create_from_image): those are never compressed, and Image.compress does not exist in an exported game. Bake them: write the image once, compress it with the editor binary and load the compressed file, or ship them as imported textures. ` : ""}Imported textures: set VRAM compression and mipmaps (fix textures). When VRAM runs out the driver starts paging and single frames take a second.`,
-      evidence: (T.largest ?? []).filter((x) => !x.compressed).slice(0, 8).map((x) => ({ texture: x.path, size: x.size.join("x"), mb: x.mb })),
+      // Format -1: the census could not tell (it is not counted as uncompressed either).
+      evidence: (T.largest ?? []).filter((x) => !x.compressed && x.format !== -1).slice(0, 8).map((x) => ({ texture: x.path, size: x.size.join("x"), mb: x.mb })),
       metric: { uncompressed_mb: T.uncompressed_large_mb, made_at_run_time_mb: runtime, textures_mb: T.mb },
       fix: runtime < T.uncompressed_large_mb * 0.7 ? { fix: "textures" } : null,
       risk: "reimport",

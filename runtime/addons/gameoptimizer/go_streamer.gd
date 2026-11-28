@@ -18,6 +18,10 @@ signal settled()
 
 enum { UNLOADED, LOADING, ATTACHING, LOADED, UNLOADING }
 
+# By path, not by its class_name: a project run from the command line (no editor scan, no --import) has no
+# global class cache yet, and GOLod would not be declared.
+const _GOLod := preload("go_lod.gd")
+
 ## JSON manifest of the chunks.
 @export_file("*.json") var manifest_path: String = ""
 ## Chunks whose box is nearer than this are loaded. 0: the manifest's value.
@@ -60,6 +64,11 @@ var _max_attach_ms: float = 0.0
 var _max_instantiate_ms: float = 0.0
 var _loads_total: int = 0
 var _unloads_total: int = 0
+# Radii that came from a manifest (the export was 0) follow the next manifest too.
+var _load_radius_from_manifest: bool = false
+var _unload_radius_from_manifest: bool = false
+# Threaded loads of chunks that a new manifest dropped: collected when they are done, so the loader lets go.
+var _abandoned: PackedStringArray = PackedStringArray()
 
 
 func _ready() -> void:
@@ -69,7 +78,9 @@ func _ready() -> void:
 		start()
 
 
-## Reads a manifest. Chunks that are loaded stay until they fall out of range.
+## Reads a manifest. Can be called while streaming: a chunk that the new manifest lists again (same id and
+## scene) keeps what it is doing, and loaded ones stay until they fall out of range; a chunk it no longer lists
+## is unloaded.
 func load_manifest(path: String) -> bool:
 	if not FileAccess.file_exists(path):
 		push_error("GOStreamer: manifest %s not found" % path)
@@ -81,13 +92,16 @@ func load_manifest(path: String) -> bool:
 	var manifest: Dictionary = parsed
 	manifest_path = path
 	cell_size = float(manifest.get("cell_size", 64.0))
-	if load_radius <= 0.0:
+	if load_radius <= 0.0 or _load_radius_from_manifest:
 		load_radius = float(manifest.get("load_radius", cell_size * 3.0))
-	if unload_radius <= 0.0:
+		_load_radius_from_manifest = true
+	if unload_radius <= 0.0 or _unload_radius_from_manifest:
 		unload_radius = float(manifest.get("unload_radius", load_radius + cell_size))
+		_unload_radius_from_manifest = true
 	unload_radius = maxf(unload_radius, load_radius)
-	_chunks.clear()
-	_by_id.clear()
+	var previous: Dictionary = _by_id.duplicate()
+	var chunks: Array[Dictionary] = []
+	var by_id := {}
 	for entry: Variant in manifest["chunks"]:
 		if not (entry is Dictionary):
 			continue
@@ -102,25 +116,34 @@ func load_manifest(path: String) -> bool:
 			box = AABB(low, high - low).abs()
 		else:
 			box = AABB(center - Vector3.ONE * cell_size * 0.5, Vector3.ONE * cell_size)
-		var chunk := {
-			"id": str(data.get("id", "chunk_%d" % _chunks.size())),
-			"scene": str(data.get("scene", "")),
-			"aabb": box,
-			"lod_scene": str(data.get("lod_scene", "")),
-			"lod_radius": float(data.get("lod_radius", 0.0)),
-			"load_radius": float(data.get("load_radius", 0.0)),
-			"unload_radius": float(data.get("unload_radius", 0.0)),
-			"state": UNLOADED,
-			"node": null,
-			"lod_node": null,
-			"lod_state": UNLOADED,
-			"wanted": false,
-			"priority": 0.0,
-			"task": -1,
-			"built": null,
-		}
-		_chunks.append(chunk)
-		_by_id[chunk["id"]] = chunk
+		var id := str(data.get("id", "chunk_%d" % chunks.size()))
+		var scene := str(data.get("scene", ""))
+		var chunk: Dictionary = {}
+		var old: Variant = previous.get(id)
+		# The same record is kept, not a copy: load jobs, attach jobs and worker threads refer to it.
+		if old is Dictionary and ((old as Dictionary)["scene"] == scene or (old as Dictionary)["state"] == UNLOADED):
+			chunk = old
+			previous.erase(id)
+		else:
+			chunk = {"id": id, "state": UNLOADED, "node": null, "lod_node": null, "lod_state": UNLOADED, "wanted": false,
+					"priority": 0.0, "task": -1, "built": null, "lod_scene": ""}
+		var lod_scene := str(data.get("lod_scene", ""))
+		if chunk["lod_scene"] != lod_scene:
+			_drop_lod(chunk)
+		chunk["scene"] = scene
+		chunk["aabb"] = box
+		chunk["lod_scene"] = lod_scene
+		chunk["lod_radius"] = float(data.get("lod_radius", 0.0))
+		chunk["load_radius"] = float(data.get("load_radius", 0.0))
+		chunk["unload_radius"] = float(data.get("unload_radius", 0.0))
+		chunks.append(chunk)
+		by_id[id] = chunk
+	# What the new manifest does not list (or lists with another scene) goes.
+	for id: Variant in previous:
+		_drop_chunk(previous[id])
+	_chunks = chunks
+	_by_id = by_id
+	_queue.clear()
 	_settled = false
 	return true
 
@@ -324,9 +347,9 @@ func _update_lod(chunk: Dictionary, near: float) -> void:
 			chunk["lod_state"] = LOADING
 			_lod_loading.append(chunk)
 	elif not show and lod_state == LOADED:
-		var node: Node = chunk["lod_node"]
+		var node: Variant = chunk["lod_node"]
 		if is_instance_valid(node):
-			node.queue_free()
+			(node as Node).queue_free()
 		chunk["lod_node"] = null
 		chunk["lod_state"] = UNLOADED
 
@@ -346,6 +369,15 @@ func _start_loads() -> void:
 
 
 func _poll_loads() -> void:
+	var a := 0
+	while a < _abandoned.size():
+		var status := ResourceLoader.load_threaded_get_status(_abandoned[a])
+		if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			a += 1
+			continue
+		if status == ResourceLoader.THREAD_LOAD_LOADED:
+			ResourceLoader.load_threaded_get(_abandoned[a])
+		_abandoned.remove_at(a)
 	if _loading_count > 0:
 		for chunk: Dictionary in _chunks:
 			if chunk["state"] != LOADING:
@@ -418,13 +450,15 @@ func _begin_attach(chunk: Dictionary, root: Node) -> void:
 		chunk["state"] = UNLOADED
 		_freeing.append(root)
 		return
-	# The root goes into the tree empty; its children follow a slice per frame.
+	# The root goes into the tree empty; its children follow a slice per frame. They keep their owner (the root),
+	# so %UniqueName lookups and owner work as in the scene. A root with a script of its own comes in whole, so its
+	# _ready and @onready see its children.
 	var children: Array[Node] = []
-	for child: Node in root.get_children():
-		children.append(child)
-	for child: Node in children:
-		root.remove_child(child)
-		child.owner = null
+	if root.get_script() == null:
+		for child: Node in root.get_children():
+			children.append(child)
+		for child: Node in children:
+			root.remove_child(child)
 	root.name = chunk["id"]
 	chunk["node"] = root
 	chunk["state"] = ATTACHING
@@ -436,7 +470,7 @@ func _finish_chunk(chunk: Dictionary) -> void:
 	chunk["state"] = LOADED
 	_loads_total += 1
 	var lod: Variant = chunk["lod_node"]
-	if lod is Node and is_instance_valid(lod):
+	if is_instance_valid(lod) and lod is Node:
 		(lod as Node).queue_free()
 	chunk["lod_node"] = null
 	if chunk["lod_state"] == LOADED:
@@ -445,8 +479,52 @@ func _finish_chunk(chunk: Dictionary) -> void:
 	if quality != null:
 		var bias: Variant = quality.call(&"get_value", "lod_bias")
 		if bias != null and not is_equal_approx(float(bias), 1.0):
-			GOLod.apply_bias(chunk["node"], float(bias))
+			_GOLod.apply_bias(chunk["node"], float(bias))
 	chunk_loaded.emit(chunk["id"])
+
+
+## Takes a chunk out of the streamer whatever it is doing: its nodes go to the free queue, a load under way is
+## let go of. The chunk is UNLOADED after.
+func _drop_chunk(chunk: Dictionary) -> void:
+	_drop_lod(chunk)
+	match int(chunk["state"]):
+		LOADING:
+			_loading_count -= 1
+			if int(chunk["task"]) >= 0:
+				WorkerThreadPool.wait_for_task_completion(int(chunk["task"]))
+				chunk["task"] = -1
+			elif chunk["scene"] != "":
+				_abandoned.append(chunk["scene"])
+			var built: Variant = chunk["built"]
+			if is_instance_valid(built) and built is Node:
+				_freeing.append(built)
+		ATTACHING:
+			for job: Dictionary in _attaching:
+				if job["chunk"] == chunk:
+					var rest: Array[Node] = job["children"]
+					for index: int in range(int(job["at"]), rest.size()):
+						_freeing.append(rest[index])
+			_attaching = _attaching.filter(func(job: Dictionary) -> bool: return job["chunk"] != chunk)
+			var root: Variant = chunk["node"]
+			if is_instance_valid(root) and root is Node:
+				_freeing.append(root)
+		LOADED:
+			_unload(chunk)
+	chunk["state"] = UNLOADED
+	chunk["node"] = null
+	chunk["built"] = null
+	chunk["wanted"] = false
+
+
+func _drop_lod(chunk: Dictionary) -> void:
+	if chunk["lod_state"] == LOADING:
+		_lod_loading.erase(chunk)
+		_abandoned.append(chunk["lod_scene"])
+	var lod: Variant = chunk["lod_node"]
+	if is_instance_valid(lod) and lod is Node:
+		(lod as Node).queue_free()
+	chunk["lod_node"] = null
+	chunk["lod_state"] = UNLOADED
 
 
 func _unload(chunk: Dictionary) -> void:
@@ -454,7 +532,7 @@ func _unload(chunk: Dictionary) -> void:
 	chunk["node"] = null
 	chunk["state"] = UNLOADED
 	_unloads_total += 1
-	if node is Node and is_instance_valid(node):
+	if is_instance_valid(node) and node is Node:
 		_freeing.append(node)
 	chunk_unloaded.emit(chunk["id"])
 
@@ -488,10 +566,12 @@ func _spend_budget() -> void:
 			break
 	# Freeing a big subtree in one go is a hitch of its own: take it apart child by child.
 	while not _freeing.is_empty() and Time.get_ticks_usec() - start < budget:
-		var node: Node = _freeing[0]
-		if not is_instance_valid(node):
+		# Read as a Variant first: a node the game freed itself cannot go into a typed variable.
+		var entry: Variant = _freeing[0]
+		if not is_instance_valid(entry):
 			_freeing.pop_front()
 			continue
+		var node: Node = entry
 		var count := node.get_child_count()
 		if count == 0:
 			_freeing.pop_front()
@@ -507,20 +587,29 @@ func _spend_budget() -> void:
 	_max_attach_ms = maxf(_max_attach_ms, _last_attach_ms)
 
 
-func _exit_tree() -> void:
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		_release()
+
+
+## The streamer is being freed: wait for the worker threads and free what is not in the tree (the nodes in it go
+## with the streamer). Leaving the tree is no reason: a streamer that is moved carries on where it was.
+func _release() -> void:
 	for chunk: Dictionary in _chunks:
 		if int(chunk["task"]) >= 0:
 			WorkerThreadPool.wait_for_task_completion(int(chunk["task"]))
 			chunk["task"] = -1
-		if chunk["built"] is Node:
-			(chunk["built"] as Node).free()
-			chunk["built"] = null
+		var built: Variant = chunk["built"]
+		if is_instance_valid(built) and built is Node:
+			(built as Node).free()
+		chunk["built"] = null
 	for job: Dictionary in _attaching:
 		var children: Array[Node] = job["children"]
 		for index: int in range(int(job["at"]), children.size()):
-			children[index].free()
+			if is_instance_valid(children[index]):
+				children[index].free()
 	_attaching.clear()
-	for node: Node in _freeing:
-		if is_instance_valid(node) and not node.is_inside_tree():
-			node.free()
+	for node: Variant in _freeing:
+		if is_instance_valid(node) and node is Node and not (node as Node).is_inside_tree():
+			(node as Node).free()
 	_freeing.clear()

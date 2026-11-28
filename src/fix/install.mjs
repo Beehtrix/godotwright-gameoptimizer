@@ -46,11 +46,15 @@ export function fixInstall(project, tx) {
   return {
     files_written: written,
     autoloads_added: added,
+    // The kit itself loads go_lod.gd by path, but a game script that names GOStreamer, GOPrewarm or GOLod needs
+    // Godot's global class list, which only an import (or the editor) writes.
+    reimport: written > 0,
+    ...(written > 0 ? { next: "Re-import once (optimizer_bench with reimport: true, `godot --headless --path <project> --import`, or open the editor), so your own scripts can use GOStreamer, GOPrewarm and GOLod by name." } : {}),
     usage: {
       quality: 'GOQuality.apply_tier("high")  # low, medium, high, ultra, cinematic; GOQuality.auto_detect() picks one',
       governor: "GOGovernor.start(60)  # holds 60 fps by moving the 3D resolution scale, then a degrade ladder",
       spawn: "GOSpawnQueue.instantiate_async(path, parent)  # threaded load, attached within a frame budget",
-      prewarm: "await GOPrewarm.new().run(scene_paths)  # compile pipelines behind the loading screen",
+      prewarm: "var prewarm := GOPrewarm.new(); add_child(prewarm); await prewarm.run(scene_paths); prewarm.queue_free()  # compile pipelines behind the loading screen",
       streamer: "GOStreamer nodes are created by fix `partition`",
       probe: "inert unless the game is started by optimizer_bench",
     },

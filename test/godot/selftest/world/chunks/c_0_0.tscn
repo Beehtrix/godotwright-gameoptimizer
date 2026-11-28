@@ -11,6 +11,7 @@ material = SubResource("m")
 [node name="c_0_0" type="Node3D"]
 
 [node name="M0" type="MeshInstance3D" parent="."]
+unique_name_in_owner = true
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 8.65, 0.5, 15.86)
 mesh = SubResource("b")
 visibility_range_end = 80.0

@@ -78,6 +78,7 @@ func _ready() -> void:
 	if DisplayServer.get_name() != "headless":
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
 	Engine.max_fps = 0
+	_hold_uncapped()
 	for constant: String in ["RENDERING_INFO_PIPELINE_COMPILATIONS_CANVAS", "RENDERING_INFO_PIPELINE_COMPILATIONS_MESH",
 			"RENDERING_INFO_PIPELINE_COMPILATIONS_SURFACE", "RENDERING_INFO_PIPELINE_COMPILATIONS_DRAW",
 			"RENDERING_INFO_PIPELINE_COMPILATIONS_SPECIALIZATION"]:
@@ -87,6 +88,39 @@ func _ready() -> void:
 		DirAccess.make_dir_recursive_absolute(_shots)
 	_phase = Phase.WAIT_SCENE
 	set_process(true)
+
+
+## Vsync and the fps cap stay off while probing, also through a quality tier (--go-tier, or the game's own
+## apply_tier): every tier has a "vsync" and a "max_fps" key, and GOQuality keeps an override over any tier.
+func _hold_uncapped() -> void:
+	var quality := get_node_or_null(^"/root/GOQuality")
+	if quality != null and quality.has_method(&"set_override"):
+		quality.call(&"set_override", "vsync", "off")
+		quality.call(&"set_override", "max_fps", 0)
+
+
+## RenderingServer.get_current_rendering_method() exists since Godot 4.4. On 4.3 the method is worked out the way
+## the engine picks it at start-up (main/main.cpp): --rendering-method, else what --rendering-driver implies, else
+## the project setting with its feature overrides (.mobile, .web); a RenderingDevice that could not be created means
+## the engine fell back to OpenGL. `ask_engine` false skips the engine call (the self-test compares both).
+static func _detect_rendering_method(ask_engine: bool = true) -> String:
+	if ask_engine and RenderingServer.has_method(&"get_current_rendering_method"):
+		return str(RenderingServer.call(&"get_current_rendering_method"))
+	var method := ""
+	var driver := ""
+	var args := OS.get_cmdline_args()
+	for index: int in args.size() - 1:
+		if args[index] == "--rendering-method":
+			method = args[index + 1]
+		elif args[index] == "--rendering-driver":
+			driver = args[index + 1]
+	if method == "" and driver != "":
+		method = "gl_compatibility" if driver.begins_with("opengl3") else "forward_plus"
+	if method == "":
+		method = str(ProjectSettings.get_setting_with_override("rendering/renderer/rendering_method"))
+	if method != "gl_compatibility" and DisplayServer.get_name() != "headless" and RenderingServer.get_rendering_device() == null:
+		method = "gl_compatibility"
+	return method
 
 
 func _load_route(path: String) -> void:
@@ -245,6 +279,8 @@ func _process(_delta: float) -> void:
 					quality.call(&"apply_tier", _tier)
 				else:
 					_warnings.append("--go-tier given but the GOQuality autoload is not there")
+			# Again here: GOQuality may come after the probe in the autoload list.
+			_hold_uncapped()
 			if _mode != "":
 				_camera = Camera3D.new()
 				_camera.name = "GOProbeCamera"
@@ -407,7 +443,7 @@ func _finish() -> void:
 	var report := {
 		"version": 1,
 		"engine": "%d.%d.%d" % [version["major"], version["minor"], version["patch"]],
-		"renderer": RenderingServer.get_current_rendering_method(),
+		"renderer": _detect_rendering_method(),
 		"adapter": RenderingServer.get_video_adapter_name(),
 		"resolution": [int(size.x), int(size.y)],
 		"scaling_3d_scale": get_viewport().scaling_3d_scale,

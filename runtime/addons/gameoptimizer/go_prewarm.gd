@@ -23,6 +23,8 @@ signal finished()
 var _jobs: Array[Dictionary] = []
 var _seen: Dictionary = {}
 var _running: bool = false
+# For the self-test: draw even without a display (nothing shows, but every step runs).
+var _draw_headless: bool = false
 
 
 ## Collects from scenes: an Array (or one) of res:// paths, PackedScenes or Nodes. Returns the number of
@@ -55,7 +57,8 @@ func prewarm_materials(materials: Array) -> int:
 
 
 ## Collects from `root_or_paths` (see prewarm_scene; null: only what was collected before) and draws it all.
-## Await it: it returns when every pipeline had its frames.
+## Await it: it returns when every pipeline had its frames. Called while a run is going, it adds to that run and
+## returns when the run (with what it added) is done. The node must be in the tree.
 func run(root_or_paths: Variant = null) -> void:
 	if root_or_paths != null:
 		prewarm_scene(root_or_paths)
@@ -64,14 +67,15 @@ func run(root_or_paths: Variant = null) -> void:
 		return
 	_running = true
 	var total := _jobs.size()
-	if total == 0 or DisplayServer.get_name() == "headless" or not is_inside_tree():
+	if not is_inside_tree() and total > 0:
+		push_warning("GOPrewarm: run() on a node that is not in the tree draws nothing; add_child() it first")
+	if total == 0 or (DisplayServer.get_name() == "headless" and not _draw_headless) or not is_inside_tree():
 		_jobs.clear()
 		_running = false
 		progress.emit(total, total)
 		finished.emit()
 		return
-	var holder := Node3D.new()
-	holder.name = "GOPrewarmStage"
+	var holder := _stage()
 	var sub_viewport: SubViewport = null
 	var camera := get_viewport().get_camera_3d()
 	if camera == null or force_sub_viewport:
@@ -108,11 +112,12 @@ func run(root_or_paths: Variant = null) -> void:
 	holder.add_child(lamp)
 	var cell := depth * 0.05
 	var done := 0
-	while done < total:
+	# The size is read every batch: a run() or prewarm_*() call during the run adds to it.
+	while done < _jobs.size():
 		if not is_instance_valid(holder) or not holder.is_inside_tree():
 			break
 		var drawn: Array[Node] = []
-		var count := mini(batch_size, total - done)
+		var count := mini(maxi(batch_size, 1), _jobs.size() - done)
 		for index: int in count:
 			var node := _make_instance(_jobs[done + index], cell)
 			var column := index % 4
@@ -122,16 +127,17 @@ func run(root_or_paths: Variant = null) -> void:
 			drawn.append(node)
 		for frame: int in maxi(frames_per_batch, 1):
 			await get_tree().process_frame
-		for node: Node in drawn:
+		for node: Variant in drawn:
 			if is_instance_valid(node):
-				node.queue_free()
+				(node as Node).queue_free()
 		done += count
-		progress.emit(done, total)
+		progress.emit(done, _jobs.size())
 	if is_instance_valid(holder):
 		holder.queue_free()
 	if sub_viewport != null and is_instance_valid(sub_viewport):
 		sub_viewport.queue_free()
-	_jobs.clear()
+	# What was not drawn (the stage left the tree) waits for the next run.
+	_jobs = _jobs.slice(done)
 	_running = false
 	finished.emit()
 
@@ -139,6 +145,15 @@ func run(root_or_paths: Variant = null) -> void:
 ## Number of pairings waiting to be drawn.
 func pending() -> int:
 	return _jobs.size()
+
+
+## The node the instances are drawn under. GOWorldPolicy leaves it alone (meta go_keep): it would turn the shadows
+## of these tiny instances off, and the shadow pipelines would not be warmed.
+func _stage() -> Node3D:
+	var holder := Node3D.new()
+	holder.name = "GOPrewarmStage"
+	holder.set_meta(&"go_keep", true)
+	return holder
 
 
 func _collect_packed(packed: PackedScene) -> void:

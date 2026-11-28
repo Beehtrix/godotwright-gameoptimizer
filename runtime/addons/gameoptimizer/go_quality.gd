@@ -22,6 +22,9 @@ const EFFECT_KEYS: Dictionary = {
 	"volumetric_fog": "volumetric_fog_enabled",
 }
 const ENV_META := &"go_authored"
+# By path, not by its class_name: a project run from the command line (no editor scan, no --import) has no
+# global class cache yet, and GOLod would not be declared.
+const _GOLod := preload("go_lod.gd")
 
 ## Where the tiers are read from.
 @export var tiers_path: String = "res://addons/gameoptimizer/quality_tiers.json"
@@ -35,6 +38,9 @@ var _user: Dictionary = {}
 var _overrides: Dictionary = {}
 var _environments: Array[Environment] = []
 var _refresh_queued: bool = false
+var _scene_check_queued: bool = false
+var _biased_scene: int = 0
+var _method: String = ""
 
 
 func _ready() -> void:
@@ -137,7 +143,7 @@ func auto_detect() -> String:
 	var names := tiers()
 	if names.is_empty():
 		return ""
-	var method := RenderingServer.get_current_rendering_method()
+	var method := _rendering_method()
 	var adapter := RenderingServer.get_video_adapter_name().to_lower()
 	var rank := 2
 	if DisplayServer.get_name() == "headless" or method == "" or method == "dummy":
@@ -216,9 +222,56 @@ func _matches_any(text: String, needles: Array) -> bool:
 
 
 func _on_node_added(node: Node) -> void:
+	# A new scene under the root (change_scene_to_*, the main scene after apply_on_ready, a level added by code)
+	# gets the lod_bias in effect, as every chunk of GOStreamer does.
+	if not _scene_check_queued and node.get_parent() == get_tree().root:
+		_scene_check_queued = true
+		_bias_current_scene.call_deferred()
 	if _tier != "" and not _refresh_queued and (node is WorldEnvironment or node is Camera3D):
 		_refresh_queued = true
 		refresh_environment.call_deferred()
+
+
+func _bias_current_scene() -> void:
+	_scene_check_queued = false
+	var scene := get_tree().current_scene
+	if scene == null or scene.get_instance_id() == _biased_scene:
+		return
+	_biased_scene = scene.get_instance_id()
+	var bias: Variant = get_value("lod_bias")
+	if bias != null and not is_equal_approx(float(bias), 1.0):
+		_GOLod.apply_bias(scene, float(bias))
+
+
+## The renderer in use: "forward_plus", "mobile", "gl_compatibility" (or "dummy").
+func _rendering_method() -> String:
+	if _method == "":
+		_method = _detect_rendering_method()
+	return _method
+
+
+## RenderingServer.get_current_rendering_method() exists since Godot 4.4. On 4.3 the method is worked out the way
+## the engine picks it at start-up (main/main.cpp): --rendering-method, else what --rendering-driver implies, else
+## the project setting with its feature overrides (.mobile, .web); a RenderingDevice that could not be created means
+## the engine fell back to OpenGL. `ask_engine` false skips the engine call (the self-test compares both).
+static func _detect_rendering_method(ask_engine: bool = true) -> String:
+	if ask_engine and RenderingServer.has_method(&"get_current_rendering_method"):
+		return str(RenderingServer.call(&"get_current_rendering_method"))
+	var method := ""
+	var driver := ""
+	var args := OS.get_cmdline_args()
+	for index: int in args.size() - 1:
+		if args[index] == "--rendering-method":
+			method = args[index + 1]
+		elif args[index] == "--rendering-driver":
+			driver = args[index + 1]
+	if method == "" and driver != "":
+		method = "gl_compatibility" if driver.begins_with("opengl3") else "forward_plus"
+	if method == "":
+		method = str(ProjectSettings.get_setting_with_override("rendering/renderer/rendering_method"))
+	if method != "gl_compatibility" and DisplayServer.get_name() != "headless" and RenderingServer.get_rendering_device() == null:
+		method = "gl_compatibility"
+	return method
 
 
 func _has_renderer() -> bool:
@@ -255,7 +308,7 @@ func _apply_effect(key: String, value: Variant) -> void:
 			enable = str(value) == "on" or (str(value) == "scene" and enable)
 		elif not bool(value):
 			enable = false
-		if key == "sdfgi" and RenderingServer.get_current_rendering_method() != "forward_plus":
+		if key == "sdfgi" and _rendering_method() != "forward_plus":
 			enable = false
 		if environment.get(property) != enable:
 			environment.set(property, enable)
@@ -268,7 +321,7 @@ func _apply_key(key: String, value: Variant) -> void:
 		_apply_effect(key, value)
 		return
 	var viewport := get_viewport()
-	var method := RenderingServer.get_current_rendering_method()
+	var method := _rendering_method()
 	var forward := method == "forward_plus"
 	var rd := method == "forward_plus" or method == "mobile"
 	match key:
@@ -316,7 +369,8 @@ func _apply_key(key: String, value: Variant) -> void:
 		"lod_bias":
 			var scene := get_tree().current_scene
 			if scene != null:
-				GOLod.apply_bias(scene, float(value))
+				_biased_scene = scene.get_instance_id()
+				_GOLod.apply_bias(scene, float(value))
 		"shadow_atlas_size":
 			viewport.positional_shadow_atlas_size = int(value)
 		"shadow_atlas_16_bits":
@@ -414,7 +468,7 @@ func _apply_taa() -> void:
 	var viewport := get_viewport()
 	var wanted: Variant = get_value("use_taa")
 	var enable := wanted != null and bool(wanted)
-	if RenderingServer.get_current_rendering_method() != "forward_plus":
+	if _rendering_method() != "forward_plus":
 		enable = false
 	if viewport.scaling_3d_mode == Viewport.SCALING_3D_MODE_FSR2:
 		enable = false

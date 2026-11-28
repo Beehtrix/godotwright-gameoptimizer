@@ -2,12 +2,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { cpSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { demo, call } from "./helpers.mjs";
 import { findGodot } from "../src/bench.mjs";
+import { census } from "../src/census.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 let godot = null;
@@ -21,19 +22,43 @@ if (process.env.GO_TEST_GODOT) {
 const skip = godot ? false : "set GO_TEST_GODOT=1 and GODOT to run";
 const clean = (out) => out.split("\n").filter((l) => /^(SCRIPT ERROR|ERROR|WARNING)/.test(l) && !/alsa|audio|pulse|status < 0|xkb|x11/i.test(l));
 
-test("runtime kit self-test in Godot (headless)", { skip, timeout: 300_000 }, () => {
+/** The self-test project with the kit (and the census tool, whose static helpers it checks), imported. */
+function selftestProject() {
   const dir = mkdtempSync(join(tmpdir(), "go-rt-"));
+  cpSync(join(here, "godot", "selftest"), dir, { recursive: true });
+  cpSync(join(here, "..", "runtime", "addons"), join(dir, "addons"), { recursive: true });
+  cpSync(join(here, "..", "runtime", "tools"), join(dir, "tools"), { recursive: true });
+  spawnSync(godot, ["--headless", "--path", dir, "--import"], { encoding: "utf8", timeout: 120_000 });
+  return dir;
+}
+
+test("runtime kit self-test in Godot (headless)", { skip, timeout: 300_000 }, () => {
+  const dir = selftestProject();
   try {
-    cpSync(join(here, "godot", "selftest"), dir, { recursive: true });
-    cpSync(join(here, "..", "runtime", "addons"), join(dir, "addons"), { recursive: true });
-    spawnSync(godot, ["--headless", "--path", dir, "--import"], { encoding: "utf8", timeout: 120_000 });
     const r = spawnSync(godot, ["--headless", "--path", dir, "--", "--selftest"], { encoding: "utf8", timeout: 240_000 });
     const out = r.stdout + r.stderr;
     assert.match(out, /SELFTEST DONE/, out.slice(-2000));
     const failed = out.split("\n").filter((l) => l.startsWith("FAIL "));
     assert.deepEqual(failed, []);
-    assert.ok(out.split("\n").filter((l) => l.startsWith("PASS ")).length >= 20);
+    assert.ok(out.split("\n").filter((l) => l.startsWith("PASS ")).length >= 40);
     assert.deepEqual(clean(out).filter((l) => /SCRIPT ERROR/.test(l)), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the kit compiles without Godot's global class cache (a project that was never opened in the editor)", { skip, timeout: 300_000 }, () => {
+  const dir = selftestProject();
+  try {
+    // What `fix install` leaves behind before anything has imported the project again: class_name GOLod,
+    // GOStreamer and GOPrewarm are not in the list, so a script that names them does not compile.
+    writeFileSync(join(dir, ".godot", "global_script_class_cache.cfg"), "list=Array[Dictionary]([])\n");
+    const kit = ["go_quality", "go_governor", "go_streamer", "go_spawn_queue", "go_prewarm", "go_lod", "go_world_policy", "go_probe"];
+    writeFileSync(join(dir, "compile_kit.gd"), `extends SceneTree\nfunc _init() -> void:\n\tvar ok := 0\n\tfor name: String in ${JSON.stringify(kit)}:\n\t\tvar script: Script = load("res://addons/gameoptimizer/%s.gd" % name)\n\t\tif script != null and script.can_instantiate():\n\t\t\tok += 1\n\t\telse:\n\t\t\tprint("KIT BROKEN ", name)\n\tprint("KIT OK ", ok)\n\tquit()\n`);
+    const r = spawnSync(godot, ["--headless", "--path", dir, "-s", "res://compile_kit.gd"], { encoding: "utf8", timeout: 120_000 });
+    const out = r.stdout + r.stderr;
+    assert.match(out, new RegExp(`KIT OK ${kit.length}\\b`), out.slice(-2000));
+    assert.deepEqual(clean(out).filter((l) => /SCRIPT ERROR|Parse Error|not declared/i.test(l)), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -67,6 +92,24 @@ test("a fully optimized demo world imports, streams and measures in Godot (headl
     assert.ok(Number(m[1]) > 10);
     assert.equal(Number(m[2]), 0);
     assert.deepEqual(clean(r.stdout + r.stderr), []);
+  } finally {
+    d.cleanup();
+  }
+});
+
+test("census: imported VRAM-compressed textures are not reported as uncompressed (headless)", { skip, timeout: 300_000 }, async () => {
+  const d = demo({ trees: 30, rocks: 20, houses: 4, lamps: 2, fences: 6, extent: 200, textureSize: 512 });
+  try {
+    const before = await census({ project: d.dir, headless: true, seconds: 1, frames: 20, godot, label: "lossless" });
+    assert.ok(before.report.textures.uncompressed_large >= 1, "the demo's lossless 512 px textures count as uncompressed");
+    call("optimizer_fix", { project: d.dir, fix: "textures" });
+    const after = await census({ project: d.dir, headless: true, seconds: 1, frames: 20, godot, label: "vram", reimport: true, scene: join(d.dir, "world", "world.tscn") });
+    assert.deepEqual(after.errors, []);
+    const T = after.report.textures;
+    assert.equal(T.uncompressed_large, 0, JSON.stringify(T.largest.slice(0, 4)));
+    assert.ok(T.largest.some((t) => t.class === "CompressedTexture2D" && t.compressed && t.format >= 0), "compressed imports are seen as compressed");
+    assert.ok(!after.findings.some((f) => f.id === "live/uncompressed-textures"));
+    assert.equal(after.report.scene, "res://world/world.tscn", "an absolute scene path is passed as res://");
   } finally {
     d.cleanup();
   }
