@@ -179,7 +179,7 @@ function cliLine(tool, args) {
   for (const [k, v] of Object.entries(args)) {
     if (k === "project" || k === positional) continue;
     const flag = `--${k.replace(/_/g, "-")}`;
-    parts.push(v === true ? flag : `${flag} ${quote(v)}`);
+    parts.push(v === true ? flag : v === false ? `--no-${k.replace(/_/g, "-")}` : `${flag} ${quote(v)}`);
   }
   return parts.join(" ");
 }

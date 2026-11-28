@@ -1,6 +1,7 @@
 // Command line: every tool as a command, JSON out with --json, readable text otherwise.
-import { TOOLS, toolByName, FIXES, validateEnumArgs, applyDefaults } from "./tools.mjs";
+import { TOOLS, toolByName, FIXES, validateArgs, applyDefaults } from "./tools.mjs";
 import { OptimizerError } from "./project.mjs";
+import { fixCommand } from "./audit.mjs";
 
 import { VERSION } from "./version.mjs";
 export { VERSION };
@@ -38,6 +39,14 @@ for (const t of EXTRA) {
   if (t.cli.positional) POSITIONAL[t.cli.command] = t.cli.positional;
 }
 
+// A value as the input's type: a number that is not one, or a boolean other than true/false, stays the string it
+// was, so validateArgs names the option and the value.
+function typed(def, v) {
+  if (def?.type === "number" || def?.type === "integer") return v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : v;
+  if (def?.type === "boolean") return v === "true" ? true : v === "false" ? false : v;
+  return def?.type === "array" ? v.split(",") : v;
+}
+
 function parseArgs(argv, tool, command) {
   const props = tool.inputSchema.properties ?? {};
   const args = {};
@@ -53,11 +62,11 @@ function parseArgs(argv, tool, command) {
       const name = no ? raw.slice(3) : raw;
       const def = props[name];
       if (!def) throw new OptimizerError(`Unknown option --${raw.replace(/_/g, "-")} for ${command}.`, `Options: ${Object.keys(props).map((k) => "--" + k.replace(/_/g, "-")).join(" ")}`);
-      if (def.type === "boolean") args[name] = no ? false : eq > 0 ? a.slice(eq + 1) !== "false" : true;
+      if (def.type === "boolean") args[name] = no ? false : eq > 0 ? typed(def, a.slice(eq + 1)) : true;
       else {
         const v = eq > 0 ? a.slice(eq + 1) : argv[++i];
         if (v === undefined) throw new OptimizerError(`Option --${raw} needs a value.`);
-        args[name] = def.type === "number" ? Number(v) : def.type === "array" ? v.split(",") : v;
+        args[name] = typed(def, v);
       }
     } else pos.push(a);
   }
@@ -66,7 +75,7 @@ function parseArgs(argv, tool, command) {
     const name = names[i];
     if (!name) throw new OptimizerError(`Unexpected argument "${v}".`);
     if (name === "id" && !/^\d+$/.test(v)) args.project = v;
-    else args[name] = props[name]?.type === "number" ? Number(v) : v;
+    else args[name] = typed(props[name], v);
   });
   return { args, json };
 }
@@ -89,7 +98,7 @@ function text(command, r, tool) {
       L.push(`${sev[f.severity]} ${f.title}   [${f.id}]`);
       L.push(`       ${f.detail}`);
       for (const e of f.evidence ?? []) L.push(`       - ${Object.entries(e).map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ")}`);
-      if (f.fix) L.push(`       fix: gameoptimizer fix ${f.fix.fix}${f.fix.scene ? ` --scene ${f.fix.scene}` : ""}`);
+      if (f.fix) L.push(`       fix: ${fixCommand({ project: r.project.root, ...f.fix })}`);
       L.push("");
     }
     if (r.plan.steps.length) {
@@ -156,8 +165,7 @@ export async function main(argv) {
   try {
     const { args, json } = parseArgs(rest, tool, command);
     for (const req of tool.inputSchema.required ?? []) if (args[req] === undefined) throw new OptimizerError(`${command} needs <${req}>.`, HELP.split("\n").find((l) => l.trim().startsWith(command)) ?? "");
-    validateEnumArgs(tool, args);
-    const result = await tool.handler(applyDefaults(tool, args));
+    const result = await tool.handler(applyDefaults(tool, validateArgs(tool, args)));
     process.stdout.write((json ? JSON.stringify(result, null, 2) : text(command, result, tool)) + "\n");
     if (typeof tool.exitCode === "function") return tool.exitCode(result);
     if (command === "compare" && result.performance === "worse") return 1;

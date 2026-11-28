@@ -103,7 +103,7 @@ export function audit(root, options = {}) {
     score: score(counts),
     findings,
     ...(kept.ignored.length ? { ignored: kept.ignored } : {}),
-    plan: plan(findings),
+    plan: plan(findings, project.root),
     ms: Date.now() - started,
   };
 }
@@ -126,28 +126,65 @@ const STEP = {
   partition: { title: "Partition the world scene into streamed chunks", risk: "structural" },
 };
 
-/** The fixes in the order to apply them, each with the findings it settles and how to verify it. */
-export function plan(findings) {
+// How much a step can change: a merged finding whose own fix arguments do more than the plain fix (paraboloid,
+// size_limit) raises the step's risk to its own. "reimport" and "measure" say what to do after, and stay.
+const RISK_RANK = { none: 0, safe: 0, "visual-safe": 1, reimport: 2, visual: 3, structural: 4 };
+const AFTER = new Set(["reimport", "measure"]);
+function stepRisk(base, raised) {
+  const parts = base.split(", ");
+  const rank = Math.max(...parts.map((p) => RISK_RANK[p] ?? 0));
+  const top = raised.filter((r) => (RISK_RANK[r] ?? 0) > rank).sort((a, b) => RISK_RANK[b] - RISK_RANK[a])[0];
+  return top ? [top, ...parts.filter((p) => AFTER.has(p))].join(", ") : base;
+}
+
+const shellWord = (v) => (/^[\w@%+=:,./-]+$/.test(String(v)) ? String(v) : JSON.stringify(String(v)));
+
+/**
+ * The command line of an optimizer_fix call: the project as the positional after the fix, then every other input
+ * as the CLI parses it back (true as --name, false as --no-name, a list joined with commas).
+ */
+export function fixCommand(args) {
+  const parts = ["gameoptimizer", "fix", shellWord(args.fix)];
+  if (args.project !== undefined && args.project !== null) parts.push(shellWord(args.project));
+  for (const [k, v] of Object.entries(args)) {
+    if (k === "fix" || k === "project" || v === undefined || v === null) continue;
+    const flag = k.replace(/_/g, "-");
+    if (v === true) parts.push(`--${flag}`);
+    else if (v === false) parts.push(`--no-${flag}`);
+    else parts.push(`--${flag}`, shellWord(Array.isArray(v) ? v.join(",") : v));
+  }
+  return parts.join(" ");
+}
+
+/**
+ * The fixes in the order to apply them, each with the findings it settles and how to verify it. Each step is a
+ * ready call: `args` (with the project when `root` is given) and the same call as a command line in `cli`.
+ */
+export function plan(findings, root) {
   const steps = new Map();
   for (const f of findings) {
     if (!f.fix) continue;
     const key = f.fix.fix + (f.fix.scene ? `|${f.fix.scene}` : "");
-    if (!steps.has(key)) steps.set(key, { fix: f.fix.fix, scene: f.fix.scene, findings: [], args: {} });
+    if (!steps.has(key)) steps.set(key, { fix: f.fix.fix, scene: f.fix.scene, findings: [], args: {}, raised: [] });
     const st = steps.get(key);
     st.findings.push(f.id);
     for (const [k, v] of Object.entries(f.fix)) if (k !== "fix") st.args[k] = v;
+    if (f.risk && Object.keys(f.fix).some((k) => k !== "fix" && k !== "scene")) st.raised.push(f.risk);
   }
   const list = [...steps.values()].sort((a, b) => ORDER.indexOf(a.fix) - ORDER.indexOf(b.fix));
-  const out = list.map((s, i) => ({
-    step: i + 1,
-    title: STEP[s.fix].title + (s.scene ? ` (${s.scene})` : ""),
-    tool: "optimizer_fix",
-    args: { fix: s.fix, ...s.args },
-    cli: `gameoptimizer fix ${s.fix}${s.scene ? ` --scene ${s.scene}` : ""}`,
-    settles: s.findings,
-    risk: STEP[s.fix].risk,
-    ...(s.fix === "instancing" && !findings.some((f) => f.id === "world/repeated-mesh-nodes" && f.severity === "high") ? { optional: true, when: "Skip it unless node count or load time is the problem: Forward+ already batches identical meshes, and partition streams them as they are." } : {}),
-  }));
+  const out = list.map((s, i) => {
+    const args = { ...(root ? { project: root } : {}), fix: s.fix, ...s.args };
+    return {
+      step: i + 1,
+      title: STEP[s.fix].title + (s.scene ? ` (${s.scene})` : ""),
+      tool: "optimizer_fix",
+      args,
+      cli: fixCommand(args),
+      settles: s.findings,
+      risk: stepRisk(STEP[s.fix].risk, s.raised),
+      ...(s.fix === "instancing" && !findings.some((f) => f.id === "world/repeated-mesh-nodes" && f.severity === "high") ? { optional: true, when: "Skip it unless node count or load time is the problem: Forward+ already batches identical meshes, and partition streams them as they are." } : {}),
+    };
+  });
   const manual = findings.filter((f) => !f.fix && f.severity !== "info").map((f) => f.id);
   return { steps: out, manual, verify: "After each step: optimizer_bench with the same route, then optimizer_compare against the baseline. Undo a step that made it worse with optimizer_undo." };
 }

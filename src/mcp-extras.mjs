@@ -96,7 +96,7 @@ const KEEP = (p) => `Verdict "improvement, picture unchanged": keep it and commi
 function optimizeText({ project: p, target: t }) {
   return `Optimize the Godot 4 project at ${p}${t ? ` for ${t} hardware` : ""}. Measure before and after every change and keep only what the numbers support. Every tool returns JSON. Coming back to a project? ${call("optimizer_status", { project: p })} says where it stands in the loop and gives the next call.
 
-1. ${call("optimizer_audit", { project: p, target: t })}: ranked findings with evidence, and \`plan.steps\`: the fixes in order, each a ready call (its \`tool\` and \`args\`; add "project"). \`plan.manual\` lists the findings that are code or content changes. Needs no Godot.
+1. ${call("optimizer_audit", { project: p, target: t })}: ranked findings with evidence, and \`plan.steps\`: the fixes in order, each a ready call (its \`tool\` and \`args\`, project included). \`plan.manual\` lists the findings that are code or content changes. Needs no Godot.
 2. ${call("optimizer_bench", { project: p, label: "baseline" })}: frame times, hitches, draw calls, memory and a screenshot per station, on a route through the predicted hotspots. Needs Godot 4 (pass "godot" or set GODOT). Without Godot, say so in your report and rely on the audit's static numbers.
 3. For each plan step, in order (skip a step marked \`optional\` unless node count or load time is the problem):
    a. Commit to git first when the step's risk is structural (instancing, partition).

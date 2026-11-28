@@ -4,7 +4,7 @@ import { Project, OptimizerError } from "./project.mjs";
 import { audit, worldScenes, TARGETS } from "./audit.mjs";
 import { World, summarize } from "./world.mjs";
 import { buildCostMap, routeFromCostMap, renderCostMap, validateCellSize } from "./costmap.mjs";
-import { Transaction, undo, journalEntries } from "./journal.mjs";
+import { Transaction, undo, journalEntries, UNDO_FORCE_PROP } from "./journal.mjs";
 import { fixSettings, fixTextures, fixLods } from "./fix/settings.mjs";
 import { fixLights, fixRanges, fixInstancing } from "./fix/scene.mjs";
 import { fixPartition } from "./fix/partition.mjs";
@@ -21,6 +21,34 @@ const projectProp = { type: "string", description: "Folder of the Godot project 
 const sceneProp = { type: "string", description: "Scene to work on, as a res:// or project-relative path. Default: the main scene, or the largest world scene." };
 const targetProp = { type: "string", enum: TARGETS, description: "Hardware the game ships on: desktop (default), mobile, web, steamdeck or vr. Rules and recommended settings follow it. Default: `target` in gameoptimizer.json, else desktop." };
 
+/**
+ * What the partition fix wrote, from its *.gostream.json manifests: `generated(f)` is true for a chunk or stand-in
+ * scene (listed in a manifest, or in the <scene>_chunks folder that holds one), `sources` are the scenes that were
+ * cut into chunks (their GOStreamer nodes load the rest).
+ */
+function streamedScenes(project) {
+  const listed = new Set();
+  const folders = [];
+  const sources = new Set();
+  for (const m of project.ext(".json").filter((f) => f.endsWith(".gostream.json"))) {
+    const folder = m.includes("/") ? m.slice(0, m.lastIndexOf("/") + 1) : "";
+    if (folder) folders.push(folder);
+    try {
+      const j = JSON.parse(project.text(m) ?? "");
+      if (typeof j?.source_scene === "string") sources.add(project.rel(j.source_scene));
+      for (const c of Array.isArray(j?.chunks) ? j.chunks : []) for (const k of ["scene", "lod_scene"]) if (typeof c?.[k] === "string") listed.add(project.rel(c[k]));
+    } catch {
+      /* not a manifest we can read: its folder still holds chunks */
+    }
+  }
+  return { generated: (f) => listed.has(f) || folders.some((d) => f.startsWith(d)), sources };
+}
+
+/**
+ * The scene a tool works on when the call names none: the main scene when it is a 3D world (meshes, or GOStreamer
+ * nodes after the partition fix), else the heaviest world scene. A chunk or stand-in scene the partition fix wrote
+ * is never picked.
+ */
 function pickScene(project, scene) {
   if (scene) {
     const rel = project.rel(scene);
@@ -28,7 +56,13 @@ function pickScene(project, scene) {
     return rel;
   }
   const world = new World(project);
-  const list = worldScenes(project, world, {});
+  const streamed = streamedScenes(project);
+  const main = project.mainScene;
+  if (main && main.endsWith(".tscn") && project.exists(main) && !streamed.generated(main)) {
+    const sum = summarize(world.flatten(main));
+    if (streamed.sources.has(main) || sum.meshInstances + sum.multimeshInstances > 0) return main;
+  }
+  const list = worldScenes(project, world, { limit: Infinity }).filter((s) => !streamed.generated(s)).slice(0, 6);
   let best = null;
   for (const s of list) {
     const sum = summarize(world.flatten(s));
@@ -62,9 +96,9 @@ const FIXES = {
 
 /**
  * Reject a value outside an inputSchema enum, naming the option and its
- * allowed values. Called from the CLI and the MCP server before the handler
- * runs, so one check covers every tool, including ones added later.
- * `fix` is left to optimizer_fix's own `Unknown fix` error (tools.mjs:152).
+ * allowed values. Part of validateArgs, which the CLI and the MCP server call
+ * before the handler runs, so one check covers every tool, including ones
+ * added later. `fix` is left to optimizer_fix's own `Unknown fix` error.
  */
 export function validateEnumArgs(tool, args) {
   for (const [name, def] of Object.entries(tool.inputSchema.properties ?? {})) {
@@ -76,6 +110,39 @@ export function validateEnumArgs(tool, args) {
       );
     }
   }
+}
+
+const show = (v) => (v === undefined ? "nothing" : typeof v === "number" && !Number.isFinite(v) ? String(v) : JSON.stringify(v));
+
+/**
+ * Checks every input of a tool call against the tool's inputSchema: number (a finite number), integer, boolean,
+ * string, array (of the item type) and enum. The CLI (after it has parsed its strings into these types) and the MCP
+ * server call it before the handler, so a string "200" for a number is an error that names the input instead of a
+ * value that a fix writes into the project. An input set to null counts as left out. Object inputs are read by
+ * their tool. Returns the arguments without the null inputs.
+ */
+export function validateArgs(tool, args) {
+  const props = tool.inputSchema.properties ?? {};
+  const out = {};
+  for (const [name, value] of Object.entries(args)) if (!(value === null && Object.hasOwn(props, name))) out[name] = value;
+  const is = (type, v) =>
+    type === "number" ? typeof v === "number" && Number.isFinite(v)
+    : type === "integer" ? Number.isInteger(v)
+    : type === "boolean" ? typeof v === "boolean"
+    : type === "string" ? typeof v === "string"
+    : true;
+  const kind = { number: "a number", integer: "a whole number", boolean: "true or false", string: "a string" };
+  for (const [name, def] of Object.entries(props)) {
+    const value = out[name];
+    if (value === undefined || !def?.type) continue;
+    const flag = `--${name.replace(/_/g, "-")}`;
+    if (def.type === "array") {
+      const item = def.items?.type;
+      if (!Array.isArray(value) || (item && !value.every((v) => is(item, v)))) throw new OptimizerError(`${flag} must be an array${item && kind[item] ? ` of ${item}s` : ""}, got ${show(value)}.`, item === "string" ? `On the command line: ${flag} a,b,c.` : undefined);
+    } else if (!is(def.type, value)) throw new OptimizerError(`${flag} must be ${kind[def.type] ?? def.type}, got ${show(value)}.`);
+  }
+  validateEnumArgs(tool, out);
+  return out;
 }
 
 // A value the caller did not really give: missing, empty, or an unexpanded "${...}" placeholder (a plugin setting
@@ -203,22 +270,27 @@ export const TOOLS = [
       if (def.needsScene) args.scene = pickScene(project, a.scene);
       const tx = new Transaction(project, a.fix, { dryRun: !!a.dry_run });
       const result = def.run(project, tx, args);
+      // A fix that cannot run here (partition without the runtime kit) says why in result.error: that is a failed
+      // call (isError over MCP, exit 2 on the CLI), not a success to measure. Nothing is committed.
+      if (typeof result?.error === "string") throw new OptimizerError(result.error, "Nothing was written.");
       const commit = tx.commit();
       const files = (list) => (list.length > 12 ? [...list.slice(0, 12), `... ${list.length - 12} more`] : list);
-      return { fix: a.fix, ...(def.needsScene ? { scene: args.scene } : {}), dry_run: !!a.dry_run, result, files_changed: files(commit.changed), files_created: commit.created.length > 12 ? commit.created.length : commit.created, files_deleted: files(commit.deleted), ...(commit.journal ? { journal: commit.journal, undo: { tool: "optimizer_undo", args: { id: commit.journal } } } : {}), next: a.dry_run ? "Run again without dry_run to apply." : "Measure: optimizer_bench, then optimizer_compare with your baseline." };
+      const none = !commit.changed.length && !commit.created.length && !commit.deleted.length;
+      const next = none ? "Nothing to change: the project already has this fix. Take the next step of the plan." : a.dry_run ? "Run again without dry_run to apply." : "Measure: optimizer_bench, then optimizer_compare with your baseline.";
+      return { fix: a.fix, ...(def.needsScene ? { scene: args.scene } : {}), dry_run: !!a.dry_run, result, files_changed: files(commit.changed), files_created: commit.created.length > 12 ? commit.created.length : commit.created, files_deleted: files(commit.deleted), ...(commit.journal ? { journal: commit.journal, undo: { tool: "optimizer_undo", args: { project: project.root, id: commit.journal } } } : {}), next };
     },
   },
   {
     name: "optimizer_undo",
     title: "Undo a fix",
-    description: "Restores the files a fix changed and removes the files it created. Without id: the last fix. With list: shows the journal and changes nothing.",
-    inputSchema: { type: "object", properties: { project: projectProp, id: { type: "number", description: "Journal entry to undo (default: the last)." }, list: { type: "boolean", description: "Only list the journal." } } },
+    description: "Restores the files a fix changed and removes the files it created. Without id: the last fix. With list: shows the journal and changes nothing. Refused, with the reason, when a later fix touched the same files or a file the fix wrote was changed since (force overrides the second).",
+    inputSchema: { type: "object", properties: { project: projectProp, id: { type: "number", description: "Journal entry to undo (default: the last)." }, list: { type: "boolean", description: "Only list the journal." }, force: UNDO_FORCE_PROP } },
     // Without id each call takes back one more entry, so it is not idempotent.
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     handler(a) {
       const project = new Project(a.project ?? ".");
       if (a.list) return { journal: journalEntries(project).map((e) => ({ id: e.id, fix: e.fix, time: e.time, changed: e.changed.length, created: e.created.length })) };
-      return undo(project, a.id);
+      return undo(project, a.id, { force: !!a.force });
     },
   },
   {
@@ -314,7 +386,9 @@ export const TOOLS = [
         godot: { type: "string", description: "Path of the Godot 4 binary (default: $GODOT, then PATH)." },
       },
     },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    // Not read-only: imports a project that was never imported (Godot's cache, and project.godot for the run) and
+    // writes its report under .gameoptimizer/census/ (a run with the same label replaces its own).
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async handler(a) {
       const r = await census({ project: a.project, pack: a.pack, scene: a.scene, seconds: a.seconds, frames: a.frames, headless: a.headless, label: a.label, godot: a.godot });
       const c = r.report;
@@ -382,7 +456,7 @@ export const TOOLS = [
     name: "optimizer_demo",
     title: "Write the demo open world",
     description: "Writes a heavy open-world Godot project to a folder: a 2 km map with forests, villages and street lights, built the unoptimized way. A safe place to try the tools; the numbers in the README come from it.",
-    inputSchema: { type: "object", required: ["dir"], properties: { dir: { type: "string", description: "Folder to write the project to." }, trees: { type: "number" }, rocks: { type: "number" }, houses: { type: "number" }, lamps: { type: "number" }, fences: { type: "number" }, seed: { type: "number" }, extent: { type: "number", description: "Size of the map in metres (default 2000)." }, texture_size: { type: "number" }, procedural: { type: "boolean", description: "Build the world from a script at run time instead of a scene file (try optimizer_census on it)." }, force: { type: "boolean", description: "Overwrite an existing project there." } } },
+    inputSchema: { type: "object", required: ["dir"], properties: { dir: { type: "string", description: "Folder to write the project to." }, trees: { type: "number" }, rocks: { type: "number" }, houses: { type: "number" }, lamps: { type: "number" }, fences: { type: "number" }, seed: { type: "number" }, extent: { type: "number", description: "Size of the map in metres (default 2000)." }, texture_size: { type: "number" }, procedural: { type: "boolean", description: "Build the world from a script at run time instead of a scene file (try optimizer_census on it)." }, force: { type: "boolean", description: "Overwrite an existing project there. What earlier runs left is removed first, so the new world starts clean: the optimizer's state (.gameoptimizer: journal, routes, reports), the files earlier fixes created (the runtime kit, world/world_chunks) and the script of a procedural demo." } } },
     // force overwrites an existing project; the same seed writes the same files.
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     handler(a) {

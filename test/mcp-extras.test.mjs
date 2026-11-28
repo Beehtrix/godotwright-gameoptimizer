@@ -275,7 +275,8 @@ const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, o
 const CORE = {
   optimizer_audit: RO,
   optimizer_costmap: RO,
-  optimizer_census: RO,
+  // census imports the project (Godot writes its import cache and .uid files), so it is not read-only.
+  optimizer_census: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   optimizer_textures: RO,
   optimizer_compare: RO,
   optimizer_explain: RO,

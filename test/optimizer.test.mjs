@@ -195,7 +195,7 @@ test("textures and settings fixes", () => {
 test("partition: every object ends up in exactly one chunk, chunks are valid scenes", () => {
   const d = demo();
   try {
-    assert.match(call("optimizer_fix", { project: d.dir, fix: "partition" }).result.error, /install/);
+    assert.throws(() => call("optimizer_fix", { project: d.dir, fix: "partition" }), /install/);
     call("optimizer_fix", { project: d.dir, fix: "install" });
     const s0 = flat(d.dir);
     const names0 = new ResourceFile(read(d.dir, SCENE)).nodes.filter((n) => ["Forest", "Rocks", "Town", "Fences"].includes(n.attrs.parent)).map((n) => `${n.attrs.parent}/${n.attrs.name}`);
