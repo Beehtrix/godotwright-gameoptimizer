@@ -1,0 +1,17 @@
+# Weekly update pull requests for the GitHub Actions the workflows use (they are pinned to commits; Dependabot moves
+# the pin and the version comment together). The package has no runtime or dev dependencies, so there is no npm entry.
+# Security fixes come as soon as an advisory is out, outside this schedule.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Amsterdam
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
