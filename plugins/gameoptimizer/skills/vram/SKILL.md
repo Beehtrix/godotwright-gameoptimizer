@@ -25,12 +25,17 @@ Work on $ARGUMENTS (or what the user named). Project: `${user_config.project}` f
 ## 2. Fix one thing at a time
 
 - Textures used in 3D: `optimizer_fix {fix: "textures", dry_run: true}`, then without `dry_run`. VRAM compression and
-  mipmaps; `size_limit` also caps the size in pixels (lower on mobile). It edits `.import` files: bench with
-  `reimport: true`. Look at the screenshots in `optimizer_compare`: UI textures and pixel art must stay sharp.
+  mipmaps; `size_limit` also caps the size in pixels, and never raises a lower cap that is set. With `target: "mobile"`
+  the audit reports textures over 2048 px (`target/mobile-texture-size`), and the plan passes `size_limit: 2048` when
+  they are on 3D materials. It
+  edits `.import` files: bench with `reimport: true`. 2D textures are left alone. Look at the screenshots in
+  `optimizer_compare`: UI textures and pixel art must stay sharp.
 - Textures inside `.glb` files (`textures/embedded-in-models`): models that share a texture each carry a copy, so
   the same pixels are in VRAM several times. Export shared textures as files next to the models; no fix does this.
 - Long music and ambience in WAV: `optimizer_fix {fix: "audio"}` compresses WAV files of at least `min_seconds`
-  (default 10 s) in their `.import` files; short effects stay WAV. Bench with `reimport: true`.
+  (default 10 s) in their `.import` files: Quite OK Audio on Godot 4.3+, IMA-ADPCM before. Short effects stay WAV.
+  Bench with `reimport: true`. `audio/wav-not-importable` names WAV files Godot cannot import at all, with the
+  ffmpeg command to re-export them.
 - The whole world in memory: stream it. `optimizer_fix {fix: "install"}`, commit, then
   `optimizer_fix {fix: "partition"}`: only the chunks near the camera are loaded. See
   `optimizer_explain {topic: "streaming"}`.
@@ -46,7 +51,10 @@ must drop with the picture unchanged. `optimizer_undo` when the picture changed 
 ## Export size
 
 Files that no scene, resource, script or setting refers to cost download size, not memory:
-`optimizer_unused {project}` lists them, conservatively. Delete them only after the user agrees, in a commit of their own.
+`optimizer_unused {project}` lists them, conservatively; `exclude_filter: true` also gives the `export_presets.cfg`
+line that keeps them out of the build without deleting anything. Delete them only after the user agrees, in a commit
+of their own. Autoloads that keep many MB for the whole run are a load-time finding
+(`load/autoload-preloads-heavy`).
 
 Memory that keeps growing over a long session is a leak, not a budget: the optimizer does not find leaks. With
 Godotwright installed, `godot_leaks` on the scene that streams or reloads names what is left behind.

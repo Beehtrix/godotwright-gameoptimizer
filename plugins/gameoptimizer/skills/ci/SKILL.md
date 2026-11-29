@@ -33,6 +33,7 @@ findings; set each limit a little above today's value, so the check passes now a
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/laaielichter/godotwright-gameoptimizer/main/gameoptimizer.schema.json",
   "target": "desktop",
   "budgets": {
     "score_min": 70,
@@ -46,11 +47,13 @@ findings; set each limit a little above today's value, so the check passes now a
 }
 ```
 
-These static budgets need no Godot. Measured budgets (`frame_ms_p50_max`, `frame_ms_p99_max`, `hitches_max`,
-`draw_calls_max`, `video_mem_mb_max`, `nodes_max`) read a benchmark report: the one named by `run`, else
-`baseline`, else the newest. Without a report they are skipped, never passed. Use the frame-time budgets only on a
-runner with a GPU: on a software renderer the milliseconds are relative, and a headless run draws nothing, so its
-draw-call and video-memory budgets are skipped.
+`$schema` lets editors complete and check every key; a wrong key or type is an error (exit code 2), never a silent
+default. These static budgets need no Godot. Measured budgets (`frame_ms_p50_max`, `frame_ms_p99_max`,
+`hitches_max`, `draw_calls_max`, `video_mem_mb_max`, `nodes_max`) read a benchmark report: the one named by `run`,
+else `baseline`, else the newest. Without a report they are skipped, never passed; with `require_measured: true`
+(`--require-measured`) they fail instead, for a job that must benchmark. Use the frame-time budgets only on a runner
+with a GPU: on a software renderer the milliseconds are relative, and a headless run draws nothing, so its
+draw-call and video-memory budgets are skipped (or fail with `require_measured`).
 
 `optimizer_check {project}` returns pass or fail for every budget with its value and its limit; `budgets` overrides
 the file for one run. On the command line `check` exits with 1 when a budget fails, which fails the CI job.
@@ -90,7 +93,12 @@ Drop `--new-only` when there is no saved baseline: the check refuses to run with
 the file and line where a finding has them, and with a baseline each result is marked new or unchanged, so the
 findings show as annotations on the pull request. Code scanning is free on public repositories; private ones need
 GitHub Advanced Security. Without it, drop the upload step: the check still fails the job. When the Godot project is
-in a subfolder of the repository, replace `.` with that folder.
+in a subfolder of the repository, replace `.` with that folder: SARIF paths start at the repository root either way
+(`--sarif-root` names another root). A repository with two Godot projects needs one `category` per project in
+upload-sarif.
+
+"Export all resources" packs `.json` files, so `gameoptimizer.json` and `gameoptimizer.baseline.json` go into the
+game too (a few KB): add `gameoptimizer*.json` to the export preset's exclude filter.
 
 ## 4. Report on the pull request
 

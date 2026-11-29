@@ -262,11 +262,39 @@ godot --path <project> -- --go-probe=/abs/out.json --go-frames=600 --go-warmup=6
 Route: `{"mode":"fly"|"stations","speed":30,"stations":[{"pos":[x,y,z],"look_at":[x,y,z]}]}`. `fly` moves a camera
 of its own along the stations, the same distance every frame (so two runs see the same frames; `speed` is not
 used); `stations` goes from one to the next, waits for streamers, measures, and saves `station_000.png` ... to
-`--go-shots`. Without a route the scene is measured as it is. Vsync and the fps cap are off while probing, also with
-`--go-tier` or a tier the game applies (GOQuality overrides `vsync` and `max_fps` for the run).
+`--go-shots`. Without a route the scene is measured as it is. Vsync, the fps cap and low-processor mode are off while
+probing, also with `--go-tier` or a tier the game applies (GOQuality overrides `vsync` and `max_fps` for the run). A
+run that forces
+`--rendering-method` also passes it as `--go-renderer=<method>`: Godot 4.3 has no
+`RenderingServer.get_current_rendering_method()` and keeps `--rendering-method` out of `OS.get_cmdline_args()`, so
+the probe (the report's `renderer`) and GOQuality read the method from there; without it, 4.3 goes by
+`rendering/renderer/rendering_method` (with its `.mobile` and `.web` overrides) and whether there is a
+RenderingDevice. Godot 4.4 and newer are asked directly.
 
-The report has `frame_ms`, `process_ms`, `physics_ms` (each `p50`, `p95`, `p99`, `max`, `mean`), `hitches` (the 20
-worst, with position, chunks loading and pipelines compiled on that frame), `hitch_count`, `hitch_threshold_ms`,
-`pipeline_compiles`, `monitors` (`draw_calls`, `primitives`, `objects`, `video_mem_mb`, `texture_mem_mb`,
-`buffer_mem_mb`, `nodes`, `orphans`, `static_mem_mb`, `physics_active_objects`, each `avg` and `max`), `stations`,
-`streamers` and `warnings`. The game quits when the report is written.
+The report (`"version": 2`) has `frame_ms`, `process_ms`, `physics_ms` (each `p50`, `p95`, `p99`, `max`, `mean`;
+`process_ms` and `physics_ms` are Godot's `Performance` monitors: the slowest frame of the last second, and
+`process_ms` includes rendering), `timing`, `passes`, `display`, `hitches` (the 20 worst, with position, chunks
+loading and pipelines compiled on that frame), `hitch_count`, `hitch_threshold_ms`, `pipeline_compiles`, `monitors`
+(`draw_calls`, `primitives`, `objects`, `video_mem_mb`, `texture_mem_mb`, `buffer_mem_mb`, `nodes`, `orphans`,
+`static_mem_mb`, `physics_active_objects`, each `avg` and `max`), `stations`, `streamers` and `warnings`. The game
+quits when the report is written.
+
+`timing` splits every measured frame (each part `p50`, `p95`, `p99`, `max`, `mean`):
+
+| Part | Measured from |
+| --- | --- |
+| `script_ms` | `SceneTree.process_frame` to the probe (it runs last), plus the rest of the process step until `RenderingServer.frame_pre_draw`: every `_process`, timers, tweens, deferred calls |
+| `physics_ms` | in a frame with a physics step: the end of the last draw (headless: the first `SceneTree.physics_frame`) to `process_frame`: physics callbacks (`_integrate_forces`, body and area signals), every `_physics_process`, navigation, the physics step |
+| `render_cpu_ms` | `RenderingServer.get_frame_setup_time_cpu()` plus `viewport_get_measured_render_time_cpu()` |
+| `gpu_ms` | `RenderingServer.viewport_get_measured_render_time_gpu()` |
+| `draw_ms` | `frame_pre_draw` to `frame_post_draw`: CPU rendering plus waiting for the GPU and the display |
+| `probe_ms` | the probe's own work |
+
+Render times are measured for the root viewport and the first 16 SubViewports that update every frame
+(`viewports_measured`; `subviewports_not_measured` counts the rest). Headless nothing is drawn, so the render parts
+are 0. `passes` holds the `visible`, `shadow` and `canvas` passes of those viewports, each with `objects`,
+`primitives` and `draw_calls` (`avg`, `max`). `display` has `server`, `headless`, `refresh_hz`, `vsync_mode`,
+`max_fps`, `low_processor_mode`, `render_thread_separate` and `adapter_type` (`RenderingDevice.DeviceType`; 4 is
+a CPU, i.e. a software renderer). Every station has `frame_ms`, `draw_calls`, `primitives`, the medians of
+`timing` and the averages of `passes`. `optimizer_bench` adds `display.fixed_fps` (the engine keeps `--fixed-fps`
+out of `OS.get_cmdline_args()`) and `bound`: what bounds the frame at each station and over the run.

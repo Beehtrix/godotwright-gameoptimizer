@@ -1,7 +1,7 @@
 {
   "name": "gameoptimizer",
   "displayName": "Godotwright Game Optimizer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Makes Godot 4 games run faster, measured: an audit from the project files (no Godot needed), a cost map of the open world, reversible fixes (world streaming, instancing, visibility ranges, texture and audio memory, quality tiers, adaptive resolution) and benchmarks with screenshot comparison that decide which fixes stay.",
   "author": {
     "name": "laaielichter",

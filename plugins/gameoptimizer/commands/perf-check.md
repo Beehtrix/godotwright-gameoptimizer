@@ -1,7 +1,7 @@
 ---
 description: Check the performance of a Godot project without changing it - audit score, top findings, budgets from gameoptimizer.json and the benchmark history, with the next step.
 argument-hint: "[project folder, optional]"
-allowed-tools: mcp__plugin_gameoptimizer_gameoptimizer__optimizer_status, mcp__plugin_gameoptimizer_gameoptimizer__optimizer_audit, mcp__plugin_gameoptimizer_gameoptimizer__optimizer_history, mcp__plugin_gameoptimizer_gameoptimizer__optimizer_textures
+allowed-tools: mcp__plugin_gameoptimizer_gameoptimizer__optimizer_status, mcp__plugin_gameoptimizer_gameoptimizer__optimizer_audit, mcp__plugin_gameoptimizer_gameoptimizer__optimizer_check, mcp__plugin_gameoptimizer_gameoptimizer__optimizer_history, mcp__plugin_gameoptimizer_gameoptimizer__optimizer_textures
 ---
 
 Check the performance of the Godot project and change nothing: no fixes, no undo, no edits.

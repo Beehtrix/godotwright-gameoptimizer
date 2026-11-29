@@ -31,7 +31,16 @@ what was loading) and the p99 frame time, never the mean.
 - script findings for work in `_process` and `_physics_process` (allocations, searches of the whole tree, nodes made
   and freed every frame): `optimizer_explain {topic: "scripts"}`.
 - physics findings (trimesh colliders on moving bodies, a high tick rate): when the frame falls behind, physics
-  catches up with several ticks in one frame; `optimizer_explain {topic: "physics"}`.
+  catches up with several ticks in one frame; `optimizer_explain {topic: "physics"}`. With many moving bodies
+  (`physics/step-spiral`) one slow frame makes the next ones slow: the physics fix with the `max_steps` the plan
+  gives caps it.
+- `export/shader-baker-off`: the exported game compiles every shader on its first launch and hitches the first time
+  each material shows up. The export fix turns on the shader baker (Godot 4.5+).
+
+Judder is not a hitch: motion that is even at 60 Hz but uneven on a 120 or 144 Hz screen, with no long frames, comes
+from physics ticks drawn without interpolation (`settings/physics-interpolation-off`,
+`script/camera-follows-physics`). `optimizer_fix {fix: "physics"}` turns interpolation on;
+`optimizer_explain {topic: "physics-feel"}` says what to change in the code after it.
 
 A world built from code has no scene for the audit to read: `optimizer_census {project}` names the script that
 built the nodes (`made_by`). Many nodes made in one frame are a hitch by themselves.
@@ -39,14 +48,18 @@ built the nodes (`made_by`). Many nodes made in one frame are a hitch by themsel
 ## 3. Fix one cause at a time
 
 - Compiles in the hitches: `optimizer_fix {fix: "install"}`, then behind the loading screen
-  `await GOPrewarm.new().run(paths)` (add it to the tree first) with the scenes and chunks the player sees first.
-  `optimizer_explain {topic: "shader-stutter"}` lists what Godot's own precompilation does not cover.
+  `var prewarm := GOPrewarm.new(); add_child(prewarm); await prewarm.run(paths)` with the scenes and chunks the
+  player sees first. `optimizer_explain {topic: "shader-stutter"}` lists what Godot's own precompilation does not
+  cover. For the exported game: `optimizer_fix {fix: "export"}`, then export again from an editor that runs the
+  preset's renderer.
 - A hitch at the moment a part of the world arrives: stream it. `optimizer_fix {fix: "install"}`, then
   `optimizer_fix {fix: "partition", dry_run: true}` and without `dry_run` after a git commit. GOStreamer loads
   chunks on a thread and attaches their nodes within `frame_budget_ms` per frame. Raise `load_radius` when chunks
   arrive late; lower it when loading itself hitches.
 - A hitch when enemies, pickups or effects spawn: `GOSpawnQueue.instantiate_async(path, parent, callback)` instead of
   `load` + `instantiate` + `add_child` in one frame, and pool what is freed and made again often.
+- Script work in every frame shows as `timing.script_ms` at each station (`stations[].timing`), and `bound.text`
+  says `script-bound` when scripts limit the frame. The script findings name the lines to change.
 - A slow start: load what the first screen does not need with `ResourceLoader.load_threaded_request()` behind the
   loading screen, poll `ResourceLoader.load_threaded_get_status()`, then `ResourceLoader.load_threaded_get()`;
   replace a `preload` of a big scene in an autoload with that.

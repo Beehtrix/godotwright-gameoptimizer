@@ -2,8 +2,10 @@
 
 The Game Optimizer makes Godot 4 games run faster, and proves it. It audits a project from its files (no Godot
 needed), predicts where an open world gets expensive, applies fixes that are journaled and can be undone (world
-streaming, instancing, visibility ranges, texture and audio memory, quality tiers, adaptive resolution), and
-measures each one with a benchmark and a screenshot comparison, so only the fixes that help stay.
+streaming, instancing, visibility ranges, texture and audio memory, quality tiers, adaptive resolution, physics
+interpolation, the shader baker, a floating origin), and measures each one with a benchmark and a screenshot
+comparison, so only the fixes that help stay. Each benchmark says what bounds the frame: the GPU, CPU rendering,
+scripts or physics.
 
 ## Install
 
@@ -19,7 +21,7 @@ In Claude Code:
 - **The MCP server** with every `optimizer_*` tool: `optimizer_status`, `optimizer_audit`, `optimizer_costmap`,
   `optimizer_census`, `optimizer_textures`, `optimizer_unused`, `optimizer_fix`, `optimizer_undo`, `optimizer_bench`,
   `optimizer_compare`, `optimizer_history`, `optimizer_check`, `optimizer_report`, `optimizer_import`,
-  `optimizer_explain` and `optimizer_demo`. See the
+  `optimizer_explain` and `optimizer_demo`, with MCP resources and prompts. See the
   [tool list](https://github.com/laaielichter/godotwright-gameoptimizer#tools).
 - **Skills Claude uses on its own** when the work calls for them, or that you start yourself:
   - `/gameoptimizer:optimize`: the measured loop (audit, baseline, one fix at a time, compare, keep or undo);
@@ -36,7 +38,8 @@ In Claude Code:
 
 Both optional, asked when you install and changed with `/plugin`:
 
-- **Godot project:** the folder with `project.godot`, when it is not the folder Claude Code runs in.
+- **Godot project:** the folder with `project.godot`, when it is not the folder Claude Code runs in. The server gets
+  it as `GAMEOPTIMIZER_PROJECT`, so every tool call that names no project works on it.
 - **Godot 4 program:** the Godot binary, only for measuring (`bench`, `census`, `import`). Empty: `godot` on the
   PATH. The audit, the cost map and every fix work without it. Measuring needs Godot 4.3 or newer.
 
@@ -50,7 +53,8 @@ Start Claude Code in your Godot project folder and ask, for example: *"Make this
   scripts.
 - **Writes:** only inside your project. Every fix goes through a journal in `.gameoptimizer/` (with the benchmark
   reports and screenshots), shows what it would change with `dry_run`, and `optimizer_undo` restores every byte.
-  Add `.gameoptimizer/` to your `.gitignore`.
+  Add `.gameoptimizer/` to your `.gitignore`. `gameoptimizer.json` (budgets) and `gameoptimizer.baseline.json`
+  (accepted findings) sit next to `project.godot` and are meant to be committed.
 - **Sends:** nothing. There is no telemetry.
 
 ## Links

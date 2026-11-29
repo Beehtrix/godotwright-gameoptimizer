@@ -15,16 +15,21 @@ Project: the path the caller gave, else `${user_config.project}` from the plugin
 2. `optimizer_audit {project}` (with `target` when the caller named the hardware). Note the plan steps and the
    findings without a fix.
 3. `optimizer_bench {project, label: "baseline"}`, or reuse a baseline from step 1 when nothing changed since.
-   Use `mode: "fly"` when the complaint is stutter or streaming, and the same mode for every later run.
+   Use `mode: "fly"` when the complaint is stutter or streaming, and the same mode for every later run. Note
+   `bound.text`: the plan steps in `bound.fixes` matter most for what limits the frame.
 4. For each plan step, in order, one at a time:
    - `optimizer_fix {project, fix, dry_run: true}` when the step is new to you; read what would change.
    - Before `instancing` or `partition` the working tree must be committed. If it is not, and the caller did not allow
      commits, skip the step and say why. `partition` needs the `install` fix first.
    - `optimizer_fix {project, fix}`, then `optimizer_bench {project, label: "<fix>"}` (with `reimport: true` after
      `textures`, `lods` or `audio`), then `optimizer_compare {project, run: "<fix>"}`.
-   - Keep the fix only when the verdict is an improvement and the pictures are unchanged. Same within the noise,
-     worse, or a changed picture you cannot justify: `optimizer_undo {project, id}` with the journal id the fix
-     returned. One retune is allowed (`pixels`, `cell_size`, `load_radius`); measure it the same way.
+   - Keep the fix only when the verdict is "improvement, picture unchanged". Same within the noise, worse, mixed,
+     more hitches, or a changed picture you cannot justify: `optimizer_undo {project, id}` with the journal id the
+     fix returned. When the picture was not compared (fly mode, headless), measure in `stations` mode before keeping.
+     One retune is allowed (`pixels`, `cell_size`, `load_radius`); measure it the same way.
+   - `physics` (risk: gameplay) and `origin` (structural) ask something of the game's own code: commit before each,
+     and list what the code must do afterwards (`reset_physics_interpolation()` after teleports; positions kept in
+     scripts follow `GOOrigin.origin_shifted`).
    - `instancing` is optional: keep it only when the comparison on this machine is better.
 5. Without Godot there is no benchmark. Then apply nothing unless the caller asked for unmeasured fixes; give the plan,
    the dry runs and the static numbers of the audit (draws, triangles, nodes, VRAM estimate), and say that nothing

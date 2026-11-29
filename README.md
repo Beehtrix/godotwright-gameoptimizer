@@ -17,6 +17,7 @@
   <a href="#measured">Measured</a> ·
   <a href="#install-for-your-agent">Install</a> ·
   <a href="#tools">Tools</a> ·
+  <a href="#in-ci">In CI</a> ·
   <a href="#limits">Limits</a> ·
   <a href="https://github.com/laaielichter/Godotwright">Godotwright</a>
 </p>
@@ -25,20 +26,24 @@
 
 **The performance optimizer for Godot 4 games, built for coding agents.** It reads a project, tells the agent what
 holds the frame rate, memory and load times back, applies the fixes itself, and proves each one with a benchmark and
-a screenshot comparison. Made for heavy open worlds; works on any 3D project.
+a screenshot comparison. Made for heavy open worlds; works on any 3D project. The 2D, audio, load-time and export
+rules apply to every game.
 
 - **Finds the problem from the files.** The audit needs no Godot and takes under a second on a 20 000-node world.
-- **Fixes it, reversibly.** World streaming, visibility ranges, light fades, texture compression, quality tiers.
-  Every change is journaled; `undo` restores every byte.
+- **Fixes it, reversibly.** World streaming, visibility ranges, light fades, texture and audio compression, quality
+  tiers, physics interpolation, the shader baker, a floating origin. Every change is journaled; `undo` restores
+  every byte.
 - **Proves it.** The same camera route before and after, frame times, draw calls, memory and a pixel comparison of
-  every screenshot. A fix that does not win is undone.
+  every screenshot, and what bounds the frame (GPU, CPU rendering, scripts or physics). A fix that does not win is
+  undone.
+- **Keeps it fast.** `check` fails a pull request that breaks a budget and puts the findings on it as SARIF.
 
 By [laaielichter](https://github.com/laaielichter). MIT. Node 20+, zero dependencies, no build step.
 Part of the **Godotwright** family: [Godotwright](https://github.com/laaielichter/Godotwright) keeps your agent's Godot
 code correct, the Game Optimizer makes the game fast. [Use them together](#use-it-with-godotwright).
 
 <p align="center">
-  <img src="docs/assets/audit.svg" alt="Terminal output of gameoptimizer audit on the demo world: score 9/100, high findings such as 16k identical meshes as separate nodes and 260 lights that never fade out, each with a fix command, and the plan." width="100%">
+  <img src="docs/assets/audit.svg" alt="Terminal output of gameoptimizer audit on the demo world: score 7/100, high findings such as 16k identical meshes as separate nodes and 260 lights that never fade out, each with a fix command, and the plan." width="100%">
 </p>
 
 ## Quick start
@@ -54,7 +59,7 @@ npx -y github:laaielichter/godotwright-gameoptimizer costmap ./world
 On your own game: `audit path/to/project`. To let your agent do the whole loop, [add the MCP server](#install-for-your-agent).
 
 <p align="center">
-  <img src="docs/assets/costmap.svg" alt="World cost map of the 2.4 km demo world: 16 by 16 cells, hot in the centre, with eight numbered benchmark stations on a dashed route. Worst view 3.9 million triangles." width="70%">
+  <img src="docs/assets/costmap.svg" alt="World cost map of the 2.4 km demo world: 16 by 16 cells, hot in the centre, with eight numbered benchmark stations on a dashed route. Worst view 4.8 million triangles." width="70%">
 </p>
 
 ## What it solves
@@ -74,8 +79,14 @@ engine leaves to you, and what this tool does about it.
 | **Shader compilation stutter** for content that arrives after the loading screen. | **GOPrewarm** draws every material and vertex format once behind the loading screen. The probe counts pipeline compilations per frame, so you can see it work. |
 | **Lights that never switch off.** Every shadowed omni light renders the scene six times. | `lights` sets distance fade from each light's range; optional dual-paraboloid shadows. |
 | **The world is built from code**, or the game only exists as a `.pck`: there is no scene file to read. | The **live census** starts the game, lets the world build and counts what is really in the tree: nodes per script that made them, repeated meshes, a mesh or a material per object, objects without a visibility range, textures that sit uncompressed in VRAM, nodes that process every frame. **GOWorldPolicy** then gives every mesh and light a visibility range, shadow rule and distance fade as it enters the tree. |
+| **A world built from code does not stream.** There are no chunk scenes to load. | A GOStreamer **generator source** (`register_source`) asks your code for a cell's nodes on a worker thread as the cell comes in range, and attaches them within the frame budget. |
+| **Precision falls apart far from the origin.** 32-bit positions jitter from about 8 km. | `origin` adds **GOOrigin**: 2 km out, the world moves back by whole cells in one physics frame. Bodies keep their velocity, streamers keep what they loaded. |
+| **Is it the GPU or the CPU?** Godot's process time is the slowest frame of the last second, rendering included. | `bench` splits every frame into script, physics, CPU rendering and GPU time and says per station what bounds it; `compare` says which part a fix moved. |
+| **Judder on 120 Hz screens.** Bodies move on 60 Hz physics ticks. | The audit finds motion on ticks with interpolation off, and a step cap that lets one slow frame slow the next. `physics` turns interpolation on and sets the cap. |
+| **Every player compiles every shader** on the first launch of the exported game. | `export` turns on the shader baker (Godot 4.5+) and binary scripts in `export_presets.cfg`. |
 | **Where is it slow?** You find out by flying around. | The **world cost map** predicts triangles, draw calls and shadowed lights per cell from the files, finds the hotspots and writes a benchmark route through them. |
 | **Did the optimization break the look?** | `bench` takes a screenshot at every station; `compare` checks them pixel by pixel next to the numbers. Runs use a fixed time step, so the sun and animations are in the same state in both. |
+| **A pull request makes it slower**, and nobody notices. | `check` fails the CI job when a budget breaks and puts the findings on the pull request as SARIF. |
 | **Importing on a machine without a GPU hangs** on VRAM-compressed textures (the GPU compressor runs on a software driver). | `import` and `bench` select the CPU compressor for the length of the import. |
 
 Everything an agent changes is journaled: `undo` restores every byte.
@@ -135,8 +146,9 @@ safe steps only: `install settings textures lights ranges`.
 | Frame time p50 (software renderer) | 629 ms | 672 ms | **+7%, worse** |
 
 `compare` called this run a regression, and it was right to: on the software renderer the frame time went up. We
-have not isolated the cause; texture filtering (mipmaps plus 16x anisotropic), which a CPU rasterizer pays for in
-full, is the likely suspect. The picture changed on purpose (up to 6% of pixels): mipmaps end the moire on the
+have not isolated the cause; texture filtering with mipmaps, which a CPU rasterizer pays for in full, is the likely
+suspect (the 16x anisotropic level that `settings` wrote in this run does not apply to the demo's materials, which
+use the default filter). The picture changed on purpose (up to 6% of pixels): mipmaps end the moire on the
 ground and in the leaves. On a GPU, measure again and keep what wins there.
 
 ## Install for your agent
@@ -147,10 +159,35 @@ The server speaks MCP over stdio. One command, no install step:
 npx -y github:laaielichter/godotwright-gameoptimizer mcp
 ```
 
-**Claude Code**
+**Claude Code plugin**: the server, four skills, the `game-optimizer` subagent and `/gameoptimizer:perf-check`.
+
+```text
+/plugin marketplace add laaielichter/godotwright-gameoptimizer
+/plugin install gameoptimizer@godotwright-gameoptimizer
+```
+
+It asks for the Godot project folder and the Godot 4 binary; both are optional. Claude uses the skills on its own,
+or you start them: `/gameoptimizer:optimize` (the measured loop), `/gameoptimizer:stutter` (hitches and loading),
+`/gameoptimizer:vram` (memory and export size) and `/gameoptimizer:ci` (budgets and SARIF). See
+[the plugin's README](plugins/gameoptimizer/README.md). For the server alone:
 
 ```sh
 claude mcp add gameoptimizer -- npx -y github:laaielichter/godotwright-gameoptimizer mcp
+```
+
+**Gemini CLI extension**: the server, [GEMINI.md](GEMINI.md) and the `gameoptimizer` skill.
+
+```sh
+gemini extensions install https://github.com/laaielichter/godotwright-gameoptimizer
+gemini extensions config godotwright-gameoptimizer GODOT   # optional: the Godot 4 binary, for measuring
+```
+
+**Cursor** (one click): [Add to Cursor](https://cursor.com/en/install-mcp?name=gameoptimizer&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImdpdGh1YjpsYWFpZWxpY2h0ZXIvZ29kb3R3cmlnaHQtZ2FtZW9wdGltaXplciIsIm1jcCJdfQ%3D%3D)
+
+**VS Code** (Copilot agent mode, one click): [Install in VS Code](https://insiders.vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522gameoptimizer%2522%252C%2522type%2522%253A%2522stdio%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522github%253Alaaielichter%252Fgodotwright-gameoptimizer%2522%252C%2522mcp%2522%255D%257D) · [VS Code Insiders](https://insiders.vscode.dev/redirect?url=vscode-insiders%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522gameoptimizer%2522%252C%2522type%2522%253A%2522stdio%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522github%253Alaaielichter%252Fgodotwright-gameoptimizer%2522%252C%2522mcp%2522%255D%257D), or from a terminal:
+
+```sh
+code --add-mcp '{"name":"gameoptimizer","type":"stdio","command":"npx","args":["-y","github:laaielichter/godotwright-gameoptimizer","mcp"]}'
 ```
 
 **Codex** (`~/.codex/config.toml`)
@@ -161,7 +198,7 @@ command = "npx"
 args = ["-y", "github:laaielichter/godotwright-gameoptimizer", "mcp"]
 ```
 
-**Gemini CLI, Cursor, VS Code, Windsurf, Cline and other MCP clients** (`mcpServers` in their JSON config)
+**Windsurf, Cline and other MCP clients** (`mcpServers` in their JSON config)
 
 ```json
 {
@@ -176,11 +213,18 @@ args = ["-y", "github:laaielichter/godotwright-gameoptimizer", "mcp"]
 
 On Windows, if `npx` does not start from the client: `"command": "cmd", "args": ["/c", "npx", "-y", ...]`.
 
-**No MCP?** Every tool is a CLI command with `--json`. [AGENTS.md](AGENTS.md) and [llms.txt](llms.txt) describe the
-loop; [skills/gameoptimizer](skills/gameoptimizer/SKILL.md) is the same as an agent skill.
+**Which project.** A call that names no `project` uses `GAMEOPTIMIZER_PROJECT`, else the folder the server runs in.
+The plugin and the extension set it from their settings; elsewhere put it in the server's environment:
+`GAMEOPTIMIZER_PROJECT=~/games/forest npx -y github:laaielichter/godotwright-gameoptimizer mcp`.
 
-Measuring needs Godot 4 (4.3 or newer; developed against 4.7.2): pass `godot` or set `GODOT`. The audit, the cost
-map and every fix work without it.
+**No MCP?** Every tool is a CLI command with `--json`. [AGENTS.md](AGENTS.md) and [llms.txt](llms.txt) describe the
+loop; [skills/gameoptimizer](skills/gameoptimizer/SKILL.md) is the same as an agent skill. Over MCP the server also
+offers resources (the loop, the skill, the runtime API, `gameoptimizer://explain/{topic}`) and five prompts:
+`optimize`, `fix-stutter`, `reduce-vram`, `optimize-for-mobile`, `ci-budget`.
+
+Measuring needs Godot 4 (4.3 or newer; developed against 4.7.2): pass `godot` or set `GODOT`. A path that does not
+exist or cannot run is an error; it never falls back to another godot on the PATH. The audit, the cost map, `check`
+without measured budgets and every fix work without Godot.
 
 ## Use it with Godotwright
 
@@ -209,32 +253,62 @@ reports 1 100 objects without a visibility range, 300 materials used by one obje
 at run time, all traced to `world_builder.gd`. After `fix policy` the second census counts 1 object without a range
 (the ground), no tiny shadow casters and no lights without a fade.
 
+To stream such a world, wrap the code that builds one cell in a GOStreamer generator source:
+`streamer.register_source(&"terrain", 64.0, build_cell, release_cell)`. `build_cell(cell: Vector3i) -> Node` runs on
+a worker thread; the streamer attaches its nodes within the frame budget and gives them back when the cell leaves.
+See the [runtime kit README](runtime/addons/gameoptimizer/README.md#worlds-built-from-code-generator-sources).
+
 ## The loop
 
 ```text
+optimizer_status                        where am I, and the next call        no Godot
 optimizer_audit                         findings + plan                      no Godot
-optimizer_bench   label=baseline        frame times, hitches, draws, memory, screenshots
+optimizer_bench   label=baseline        frame times, hitches, draws, memory, screenshots, what bounds the frame
 optimizer_fix     fix=<step>            one step of the plan (dry_run to preview)
 optimizer_bench   label=<step>
-optimizer_compare run=<step>            better / same / worse, picture same / changed
+optimizer_compare run=<step>            better / same / worse, picture same / changed, which part moved
         keep it, or optimizer_undo
+optimizer_check                         budgets in CI (exit 1 on a fail)     no Godot
 ```
+
+Keep a fix only when `compare` says "improvement, picture unchanged". On "mixed" (faster at p50, slower at p99) or
+"more hitches", look at the hitches, then tune or undo. When the picture was not compared (fly mode, headless, no
+display), measure both runs in `stations` mode with a display first. The bound of the baseline says which steps
+matter: when the frame is GPU-bound, settings and textures matter more than nodes; when it is CPU-bound in
+rendering, ranges, instancing and partition do. The audit's plan marks those steps.
 
 ## Tools
 
 | Tool | CLI | What it does |
 | --- | --- | --- |
-| `optimizer_audit` | `audit` | Findings with evidence and the plan. Accepts optional `cell_size` (metres) to control cost-map resolution; defaults based on world size. Reads scenes, models, textures, import files, settings, scripts and shaders. |
+| `optimizer_status` | `status` | Where the project stands in the loop: Godot found, the runtime kit current, the journal, the runs, a baseline, `.gameoptimizer` git-ignored. `next` is the one call to make now, ready to run. Reads files only. |
+| `optimizer_audit` | `audit` | Findings with evidence and the plan. Reads scenes, models, textures, audio, import files, settings, export presets, scripts and shaders. `target`: `mobile`, `web`, `steamdeck` or `vr` (default `desktop`). `cell_size` sets the cost-map cells (metres). |
 | `optimizer_costmap` | `costmap` | Predicted cost per world cell, hotspots, a text picture of the map, a benchmark route. |
 | `optimizer_census` | `census` | Starts a scene (project or `--pack game.pck`), lets it build, counts the live tree and reports findings. For worlds built from code. |
 | `optimizer_textures` | `textures` | GPU memory per texture, largest first. |
-| `optimizer_fix` | `fix <name>` | `install`, `policy`, `settings`, `textures`, `lods`, `lights`, `ranges`, `instancing`, `partition`. `dry_run` supported. |
-| `optimizer_undo` | `undo [id]` | Takes a fix back; `--list` shows the journal. |
-| `optimizer_bench` | `bench` | Runs the game with the probe: percentiles, hitches with position and cause, monitors, screenshots. `stations` or `fly`. |
-| `optimizer_compare` | `compare <run>` | Baseline against a run, per metric, per station and per screenshot. Exit code 1 on a regression. |
-| `optimizer_import` | `import` | Godot's import, also on machines without a GPU. |
-| `optimizer_explain` | `explain <topic>` | Why a finding costs performance in Godot, how the fix works, what to check after. |
-| `optimizer_demo` | `demo <dir>` | Writes the heavy open-world demo project. |
+| `optimizer_unused` | `unused` | Files nothing refers to, by folder with their size. Read-only; `--exclude-filter` gives the `export_presets.cfg` line that keeps them out of the build. |
+| `optimizer_fix` | `fix <name>` | `install`, `policy`, `settings`, `physics`, `export`, `textures`, `audio`, `lods`, `lights`, `ranges`, `instancing`, `partition`, `origin`. `dry_run` supported. |
+| `optimizer_undo` | `undo [id]` | Takes a fix back; `--list` shows the journal. Refused when a later fix depends on it or a file the fix wrote was edited since; `--force` undoes it anyway. |
+| `optimizer_bench` | `bench` | Runs the game with the probe: percentiles, hitches with position and cause, monitors, draw calls per pass, screenshots, and what bounds the frame at each station. `stations` or `fly`. |
+| `optimizer_compare` | `compare <run>` | Baseline against a run, per metric, per station and per screenshot, and which part of the frame the fix moved. Exit code 1 on a regression. |
+| `optimizer_history` | `history` | Every benchmark run, oldest first, with the change of p50, p99, draw calls and video memory against the baseline. |
+| `optimizer_check` | `check` | The budgets in `gameoptimizer.json`, pass or fail, with a findings baseline and SARIF. Exit code 1 on a fail. See [In CI](#in-ci). |
+| `optimizer_report` | `report` | One Markdown page for a pull request: the audit, the fixes, the runs and the last comparison. `--write` saves `.gameoptimizer/report.md`. |
+| `optimizer_import` | `import` | Godot's import, also on machines without a GPU. `ok: false` with the reason when Godot fails. |
+| `optimizer_explain` | `explain <topic>` | Why a finding costs performance in Godot, how the fix works, what to check after. Takes a topic or any finding id. |
+| `optimizer_demo` | `demo <dir>` | Writes the heavy open-world demo project. `--force` overwrites one and first removes what earlier runs left. |
+
+| Fix | What it changes |
+| --- | --- |
+| `install` | Adds the runtime kit (`addons/gameoptimizer`) and its autoloads. |
+| `policy` | GOWorldPolicy: culling rules for nodes that scripts create at run time. |
+| `settings` | The recommended project settings for the `target`. |
+| `physics` | Physics interpolation on; with `max_steps`, a cap on physics steps per frame. Risk: gameplay (call `reset_physics_interpolation()` after teleports). |
+| `export` | The shader baker (Godot 4.5+) and compressed binary scripts in `export_presets.cfg` (`preset` for one), nothing else. |
+| `textures`, `audio`, `lods` | `.import` files: VRAM compression and mipmaps for 3D textures (`size_limit` caps them), Quite OK Audio for WAV files of `min_seconds` (10) or more (IMA-ADPCM before 4.3), mesh LODs. Re-import after. |
+| `lights`, `ranges` | Distance fade for lights (`paraboloid` for cheaper omni shadows); visibility ranges from each object's size (`pixels`), tiny shadow casters off. |
+| `instancing`, `partition` | Repeated meshes into one MultiMesh per cell; the world scene into streamed chunks with stand-ins (needs `install`). Structural: commit first. |
+| `origin` | A GOOrigin node under the world scene's root (needs `install`); `threshold` is the shift distance (2000 m). |
 
 ## What the audit looks at
 
@@ -245,17 +319,105 @@ optimizer_compare run=<step>            better / same / worse, picture same / ch
   frame.
 - **Textures and models**: 3D textures without VRAM compression or mipmaps, oversized textures, textures embedded
   in models, models imported without LODs.
-- **Settings**: occlusion culling, VRAM compression, anisotropic filtering, debanding, physics engine and thread,
-  culling thread threshold, MSAA with temporal AA, native high resolution without an upscaler, physics tick rate,
-  uncapped frame rate, shadow atlas size. Every path was checked against the Godot 4.7 class reference.
+- **Settings**: occlusion culling, VRAM compression, anisotropic filtering (where a material or shader uses it),
+  debanding, physics engine, culling thread threshold, MSAA with temporal AA, native high resolution without an
+  upscaler, physics tick rate, uncapped frame rate, shadow atlas size. The physics thread is advice only: with it on,
+  Godot allows physics queries in the physics process only. Every path was checked against the Godot 4.7 class
+  reference.
 - **The running game** (`census`): the same world rules on the live tree, plus a mesh or a material per object,
   uncompressed and run-time textures, nodes that process every frame, tree size, SubViewports that always update,
   canvas item counts, trimesh faces, distance from the origin. Every row names the script that built the nodes.
 - **Scripts**: whole-tree searches from the root, time tests that stay true for a window of frames, label text
-  set every frame, textures made from images at run time, node lookups and `load()` on per-frame paths, a `MeshInstance3D` or a material per object in a loop,
-  `instantiate()` in loops, collision built from meshes in loops, mesh generation on the main thread, `print` every
-  frame, arrays allocated every frame. This is where worlds built from code show up.
+  set every frame, textures made from images at run time, node lookups and `load()` on per-frame paths, a
+  `MeshInstance3D` or a material per object in a loop, `instantiate()` in loops, collision built from meshes in
+  loops, mesh generation on the main thread, `print` every frame, arrays allocated every frame. Main-thread stalls:
+  texture data read back from the GPU, files read, parsed or written every frame, `OS.delay_msec` outside a thread.
+  Per-frame waste: `connect()` and timers every frame, nodes made and freed instead of pooled, physics queries in
+  loops, `get_pixel`/`set_pixel` in nested loops. Only code that runs on each call of a per-frame callback counts
+  (not under an `if`, not after a throttling return); editor-only code and test suites are skipped. This is where
+  worlds built from code show up.
 - **Shaders**: screen and depth reads, `discard` without a depth prepass, long texture loops.
+- **Audio**: WAV files of 10 s or more imported as uncompressed PCM (about 10 MB per minute of stereo), WAV files
+  Godot's importer refuses or imports as silence (with the reason and an ffmpeg command), many AudioStreamPlayer3D
+  nodes without `max_distance`.
+- **Materials**: alpha blending on many instances, identical materials saved as separate resources, double-sided
+  opaque materials on closed meshes.
+- **Environment** (Forward+): two or more of SSR, SSIL, volumetric fog and SDFGI without quality tiers, a volumetric
+  fog buffer above 64x64x64, SSR above 128 steps, VoxelGI at 512 subdivisions with its GPU memory.
+- **2D**: shadowed 2D lights over occluders, deprecated `TileMap` nodes and TileMaps with many layers, thousands of
+  static sprites that could be a TileMapLayer or MultiMesh, a material copy per canvas item that breaks batching.
+- **Physics, navigation and animation**: continuous collision on many bodies, areas that are both monitoring and
+  monitorable, masks on all 32 layers, many avoidance agents, navigation baked per frame or on the main thread,
+  animation trees and players that run off screen. Physics feel: interpolation off while scripts move bodies or
+  cameras below 120 ticks (judder on 120 to 165 Hz screens; 2D from Godot 4.3, 3D from 4.4), many moving bodies with
+  the default cap of 8 steps per frame, cameras that copy a body's position in `_process`.
+- **Load time and export**: what loads before the first frame (the main scene and the autoloads, with the chain that
+  pulls each heavy file in), autoloads that keep many MB for the whole run, files the game loads that an export
+  preset leaves out, unused files that an export still packs, presets without the shader baker on Godot 4.5+, and
+  presets that ship scripts as text.
+- **Targets** (`target`): the renderer phones, browsers and headsets run and the effects it lacks, ETC2/ASTC import,
+  textures over 2048 px on mobile, lights per mesh over the Mobile and Compatibility limits, occluders on the web,
+  native resolution on the Steam Deck, temporal AA and foveation with MSAA in VR. `export_presets.cfg` is evidence
+  only; it never changes the target.
+- **The runtime kit**: installed but no quality tier ever applied; the audit names the findings that stay quiet
+  because of it.
+
+## In CI
+
+`optimizer_check` turns "it got slower" into a failing check on the pull request that made it slower. It reads
+`gameoptimizer.json` next to `project.godot`; with `$schema`, editors complete and check every key:
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/laaielichter/godotwright-gameoptimizer/main/gameoptimizer.schema.json",
+  "target": "desktop",
+  "ignore": [{ "id": "world/no-occluders", "reason": "indoor levels only" }],
+  "budgets": { "score_min": 60, "high_max": 0, "texture_vram_mb_max": 1500, "frame_ms_p99_max": 20 }
+}
+```
+
+- Static budgets need no Godot: `score_min`, `high_max`, `medium_max`, `findings_max`, `texture_vram_mb_max`,
+  `view_triangles_max` and `view_draws_max` (the worst cell of any audited scene), `scene_nodes_max`.
+- Measured budgets read a `bench` report (`--run`, default the baseline, else the newest): `frame_ms_p50_max`,
+  `frame_ms_p99_max`, `hitches_max`, `draw_calls_max`, `video_mem_mb_max`, `nodes_max`. Without a report they are
+  skipped, never passed; `--require-measured` makes them fail, for a job that must benchmark.
+- `ignore` takes finding ids, prefixes (`script/*`) and a `file` glob; ignored findings leave the score and the plan.
+  `--budgets high_max=0,score_min=80` overrides the file for one run.
+- `check --save-baseline` writes today's findings to `gameoptimizer.baseline.json`. Commit it with
+  `gameoptimizer.json`: `--new-only` then counts only findings that are not in it, so an old project can adopt
+  budgets without fixing everything first.
+- `--sarif gameoptimizer.sarif` writes SARIF 2.1.0 with paths from the git repository root, so a Godot project in a
+  subfolder works (`--sarif-root` names another root).
+- Exit code 0: every budget passed. 1: a budget failed. 2: an error in the input or in `gameoptimizer.json` (a wrong
+  key or type is an error, never a silent default).
+
+```yaml
+# .github/workflows/performance.yml
+name: Performance budget
+on: pull_request
+permissions:
+  contents: read
+  security-events: write
+jobs:
+  budget:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npx -y github:laaielichter/godotwright-gameoptimizer check . --new-only --sarif gameoptimizer.sarif
+      - uses: github/codeql-action/upload-sarif@v4
+        if: always()
+        with:
+          sarif_file: gameoptimizer.sarif
+          category: gameoptimizer
+```
+
+Drop `--new-only` until a baseline is committed. Code scanning is free on public repositories; without it, drop the
+upload step and the check still fails the job. "Export all resources" packs `.json` files, so add
+`gameoptimizer*.json` to the export preset's exclude filter. `optimizer_report` writes the same numbers as Markdown
+for the pull request. The [ci skill](plugins/gameoptimizer/skills/ci/SKILL.md) has the whole setup.
 
 ## The runtime kit
 
@@ -268,9 +430,12 @@ GOQuality.set_value("scaling_3d_scale", 0.67)   # one key, for a settings menu
 GOGovernor.start(60)                             # hold 60 fps with dynamic resolution
 GOSpawnQueue.instantiate_async("res://enemy.tscn", parent, func(node): ...)
 await prewarm.run(["res://world/world_chunks/Town/c_0_0.tscn"])   # GOPrewarm, behind the loading screen
+streamer.register_source(&"terrain", 64.0, build_cell, release_cell)  # GOStreamer: cells your code builds
+origin.origin_shifted.connect(_on_origin_shifted)   # GOOrigin: move the positions your scripts keep
 ```
 
-`GOStreamer` nodes are placed by `partition`. The full API is in
+`GOStreamer` nodes are placed by `partition`; a generator source streams a world your code builds. GOOrigin (a
+floating origin) is added by `origin`. The full API is in
 [runtime/addons/gameoptimizer/README.md](runtime/addons/gameoptimizer/README.md).
 
 ## Limits
@@ -279,20 +444,32 @@ await prewarm.run(["res://world/world_chunks/Town/c_0_0.tscn"])   # GOPrewarm, b
   counted but not opened.
 - A world built entirely from code has no scene to partition. `census` shows what the code builds and which
   script builds it, `fix policy` culls it at run time, and the script rules point at the loops; merging nodes into
-  MultiMeshes or streaming generated chunks is then a change in that code.
-- Stand-ins cover plain meshes. Models placed as `.glb` scenes, skinned meshes, MultiMeshes and anything with a
-  light that still shines beyond the load radius stay real nodes in far chunks.
-- `instancing` and `partition` leave nodes alone that have a script, a group, children (instancing), a connection
-  or a NodePath pointing at them. Code that finds moved nodes by path has to change.
+  MultiMeshes is then a change in that code, and streaming it takes a GOStreamer generator source around the code
+  that builds one cell.
+- Stand-ins cover plain meshes, with the node's material override, overlay, shadow mode and layers; hidden meshes
+  get none. Models placed as `.glb` scenes, skinned meshes, MultiMeshes, meshes whose surfaces have different
+  material overrides and anything with a light that still shines beyond the load radius stay real nodes in far
+  chunks.
+- `instancing` leaves nodes alone that have a script, a group, children, a connection or a NodePath pointing at
+  them. `partition` leaves a container's child in the world scene when a connection or a NodePath points at it,
+  when it holds a unique name (`%Name`) or a NodePath that points out of it, or when it holds another streamed
+  container. Nodes with a script or a group move with their chunk. Code that finds moved nodes by path has to change.
 - Occluders are not baked for you (Godot bakes them in the editor); the audit says when they are missing.
 - Visibility distances assume a 75° field of view at 1080p; `pixels` and the tiers' `lod_bias` scale them.
-- Without a GPU, frame times come from a software renderer and only compare with each other.
+- These need Godot 4.3+: `bench`, `census`, `import` and the measured budgets of `check`. The shader baker bakes
+  when you export, from an editor that runs the preset's renderer (Direct3D 12 needs a Windows editor, Metal a
+  macOS one). GOOrigin moves the world, not the positions your scripts keep: those follow `origin_shifted`.
+- Without a GPU, frame times come from a software renderer and only compare with each other; `bench` then says the
+  bound is `unknown (software renderer)`, and headless runs say `unknown (headless)`. Trust draw calls, nodes and
+  memory there.
+- Godot 3 projects are refused: convert them in Godot 4 first.
 
 ## Development
 
 ```sh
 npm test                      # no dependencies, no Godot
 GO_TEST_GODOT=1 npm test      # also runs the runtime kit and a full optimize-and-measure in Godot
+node scripts/sync-version.mjs # after a version change in package.json: server.json, the plugin, the extension
 ```
 
 See [AGENTS.md](AGENTS.md) for the layout and the rules, and [CONTRIBUTING.md](CONTRIBUTING.md) for how to help.
