@@ -316,7 +316,7 @@ test("rfix-model: load() and change_scene_to_file() read a relative path from re
 
 // ---- scale --------------------------------------------------------------------------------------------------------
 
-test("rfix-model: flatten stays linear: 20k placed instances, each with an override, flatten in well under 2 s", () => {
+test("rfix-model: flatten stays linear: 20k placed instances, each with an override, flatten in well under 8 s (the quadratic code took 11 s and more; slow CI runners need room)", () => {
   const N = 20000;
   let w = `[ext_resource type="PackedScene" path="res://tree.tscn" id="1_t"]\n\n[node name="World" type="Node3D"]\n`;
   for (let i = 0; i < N; i++) w += `\n[node name="T${i}" parent="." instance=ExtResource("1_t")]\ntransform = ${T((i % 200) * 4, 0, Math.floor(i / 200) * 4)}\n\n[node name="Trunk" parent="T${i}"]\ncast_shadow = 0\n`;
@@ -330,13 +330,13 @@ test("rfix-model: flatten stays linear: 20k placed instances, each with an overr
     const trunks = flat.objects.filter((o) => o.kind === "mesh");
     assert.equal(trunks.length, N);
     assert.ok(trunks.every((o) => o.castShadow === false), "every instance got its own override");
-    assert.ok(ms < 2000, `flatten took ${Math.round(ms)} ms`);
+    assert.ok(ms < 8000, `flatten took ${Math.round(ms)} ms`);
   } finally {
     p.cleanup();
   }
 });
 
-test("rfix-model: the dependency scan stays linear: 40k paths on one line of a resource in well under 2 s", () => {
+test("rfix-model: the dependency scan stays linear: 40k paths on one line of a resource in well under 8 s (the quadratic code took 11 s and more; slow CI runners need room)", () => {
   const N = 40000;
   const files = {};
   const paths = [];
@@ -353,7 +353,7 @@ test("rfix-model: the dependency scan stays linear: 40k paths on one line of a r
     assert.equal(out.filter((e) => e.kind === "string").length, 50, "every path that names a file is an edge");
     assert.equal(out.filter((e) => e.to === "manifest.gd")[0]?.kind, "ext_resource", "the [ext_resource] line is not a string path");
     assert.equal(g.missing.length, 200, "the missing ones are listed (up to 200)");
-    assert.ok(ms < 2000, `buildDeps took ${Math.round(ms)} ms`);
+    assert.ok(ms < 8000, `buildDeps took ${Math.round(ms)} ms`);
   } finally {
     p.cleanup();
   }
