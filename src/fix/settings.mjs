@@ -124,6 +124,17 @@ export function fixTextures(project, tx, { sizeLimit = 0 } = {}) {
   return { textures: done.length, vram_mb_before: Math.round(before / 104857.6) / 10, vram_mb_after: Math.round(after / 104857.6) / 10, files: done.slice(0, 40), next: done.length ? "Re-import: `godot --headless --path <project> --import` (optimizer_bench does it for you)." : undefined };
 }
 
+/** Skinned meshes under this many triangles keep their import as it is: the lods fix leaves them alone. */
+export const SKINNED_LOD_MIN_TRIANGLES = 20000;
+
+/**
+ * Whether the lods fix leaves a model (readModel) alone: a skinned model under 20k triangles. The fix skips it and
+ * models/lods-disabled does not list it, so the step settles the finding.
+ */
+export function lodsSkipped(model) {
+  return (model?.skins ?? 0) > 0 && (model?.triangles ?? 0) < SKINNED_LOD_MIN_TRIANGLES;
+}
+
 export function fixLods(project, tx) {
   const done = [];
   for (const f of project.ext(".glb", ".gltf")) {
@@ -134,20 +145,23 @@ export function fixLods(project, tx) {
     if (imp.param("meshes/create_shadow_meshes") === false) params["meshes/create_shadow_meshes"] = true;
     if (Object.keys(params).length === 0) continue;
     const model = readModel(project.abs(f));
-    if (model.skins > 0 && model.triangles < 20000) continue;
+    if (lodsSkipped(model)) continue;
     if (setImportParams(project, tx, f, params)) done.push({ file: f, triangles: model.triangles, set: params });
   }
   return { models: done.length, files: done.slice(0, 40), next: done.length ? "Re-import: `godot --headless --path <project> --import`." : undefined };
 }
 
-/** Models imported with LODs off: for the audit. */
+/**
+ * Models imported with LODs off, for the audit (models/lods-disabled): the ones the lods fix turns them on for. A
+ * model the fix leaves alone (lodsSkipped: skinned and under 20k triangles) is not listed.
+ */
 export function modelsWithoutLods(project) {
   const out = [];
   for (const f of project.ext(".glb", ".gltf")) {
     const imp = project.importOf(f);
     if (!imp || imp.importer !== "scene" || imp.param("meshes/generate_lods") !== false) continue;
     const model = readModel(project.abs(f));
-    if (model.triangles >= 3000) out.push({ file: f, triangles: model.triangles });
+    if (model.triangles >= 3000 && !lodsSkipped(model)) out.push({ file: f, triangles: model.triangles });
   }
   return out;
 }

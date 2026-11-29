@@ -483,3 +483,90 @@ test("the new script rules reach optimizer_audit and optimizer_explain, and the 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---- script/text-set-every-frame (unguardedOnly): blocks, not columns -------------------------------------------------
+
+const TEXT = "script/text-set-every-frame";
+const hud = (...body) => ({ "hud.gd": gd("extends Node", "var label: Label", "var changed := false", "", ...body) });
+const lines = (ids) => ids.get(TEXT)?.evidence.map((e) => e.line) ?? [];
+
+test("script/text-set-every-frame: at the top level of _process whatever the indent; quiet inside any block", () => {
+  // Tabs, two spaces and eight spaces: the top-level assignment is reported every time.
+  for (const [indent, name] of [["\t", "tabs"], ["  ", "two spaces"], ["        ", "eight spaces"]]) {
+    const ids = scripts(hud("func _process(_delta: float) -> void:", `${indent}label.text = str(Engine.get_frames_drawn())`));
+    assert.deepEqual(lines(ids), [6], name);
+  }
+  // A one-line function body is its top level too.
+  assert.deepEqual(lines(scripts(hud("func _process(_delta: float) -> void: label.text = \"x\""))), [5]);
+
+  // Inside an if, else, match branch, loop or lambda block it is guarded, whatever the indent (two spaces put an
+  // if body where a tab-indented top level would be; eight spaces put the top level where an if body would be).
+  const guarded = [
+    ["two-space if", ["func _process(_delta: float) -> void:", "  if changed:", "    label.text = \"x\""]],
+    ["eight-space if", ["func _process(_delta: float) -> void:", "        if changed:", "                label.text = \"x\""]],
+    ["one-line if", ["func _process(_delta: float) -> void:", "\tif changed: label.text = \"x\""]],
+    ["else", ["func _process(_delta: float) -> void:", "\tif not changed:", "\t\tpass", "\telse:", "\t\tlabel.text = \"x\""]],
+    ["one-line else", ["func _process(_delta: float) -> void:", "\tif not changed: pass", "\telse: label.text = \"x\""]],
+    ["match", ["func _process(_delta: float) -> void:", "\tmatch changed:", "\t\ttrue:", "\t\t\tlabel.text = \"x\""]],
+    ["for", ["func _process(_delta: float) -> void:", "\tfor i in 3:", "\t\tlabel.text = str(i)"]],
+    ["while", ["func _process(_delta: float) -> void:", "\twhile changed:", "\t\tlabel.text = \"x\"", "\t\tchanged = false"]],
+    ["lambda", ["func _process(_delta: float) -> void:", "\tvar set_it := func() -> void:", "\t\tlabel.text = \"x\"", "\tset_it.call()"]],
+    ["one-line lambda", ["func _process(_delta: float) -> void:", "\tvar set_it := func() -> void: label.text = \"x\"", "\tset_it.call()"]],
+    // A condition over two lines whose continuation sits at the body's indent: the body is still inside the if.
+    ["two-line if", ["func _process(_delta: float) -> void:", "\tif (changed", "\t\tand label != null):", "\t\tlabel.text = \"x\""]],
+    ["backslash if", ["func _process(_delta: float) -> void:", "\tif changed and \\", "\t\tlabel != null:", "\t\tlabel.text = \"x\""]],
+  ];
+  for (const [name, body] of guarded) quiet(scripts(hud(...body)), TEXT, name);
+
+  // After the block, at the top level again: reported, and only that line.
+  const after = scripts(hud("func _process(_delta: float) -> void:", "  if changed:", "    label.text = \"a\"", "  label.text = \"b\""));
+  assert.deepEqual(lines(after), [8]);
+  const afterTwoLine = scripts(hud("func _process(_delta: float) -> void:", "\tif (changed", "\t\tand label != null):", "\t\tlabel.text = \"a\"", "\tlabel.text = \"b\""));
+  assert.deepEqual(lines(afterTwoLine), [9]);
+});
+
+test("a condition over several lines guards its body for the every-frame rules too, and a loop header over lines is a loop", () => {
+  // Before: the continuation line opened no if block, so the body counted as code that runs on every call.
+  const ids = scripts({
+    "save.gd": gd(
+      "extends Node",
+      "var dirty := false",
+      "",
+      "func _process(_delta: float) -> void:",
+      "\tif (dirty",
+      "\t\t\tand Engine.get_frames_drawn() > 10):",
+      "\t\tvar f := FileAccess.open(\"user://save.dat\", FileAccess.WRITE)",
+    ),
+  });
+  quiet(ids, "script/file-io-every-frame", "the open is under an if whose condition takes two lines");
+  const bad = scripts({ "save.gd": gd("extends Node", "", "func _process(_delta: float) -> void:", "\tvar f := FileAccess.open(\"user://save.dat\", FileAccess.WRITE)") });
+  assert.ok(bad.has("script/file-io-every-frame"), "and at the top level it is reported");
+
+  // Nested loops whose outer header takes two lines still multiply: 256 x 256 set_pixel calls.
+  const pixels = scripts({
+    "paint.gd": gd(
+      "extends Node",
+      "",
+      "func paint(img: Image) -> void:",
+      "\tfor x in range(",
+      "\t\t\t256):",
+      "\t\tfor y in range(256):",
+      "\t\t\timg.set_pixel(x, y, Color.RED)",
+    ),
+  });
+  assert.ok(pixels.has("script/image-pixel-loop"), JSON.stringify([...pixels.keys()]));
+});
+
+test("the script rules count loop iterations with the reader's loopBound", async () => {
+  const { loopBound } = await import("../src/godot/gdscript.mjs");
+  const { readFileSync } = await import("node:fs");
+  assert.deepEqual(["for i in 8:", "\tfor i in range(64):", "for i in range(2, 10):  ", "for i in range(0, 10, 2):", "for c in cells:"].map(loopBound), [8, 64, 8, 5, Infinity]);
+  const src = readFileSync(new URL("../src/analyze/scripts.mjs", import.meta.url), "utf8");
+  assert.match(src, /import \{[^}]*\bloopBound\b[^}]*\} from "\.\.\/godot\/gdscript\.mjs"/);
+  assert.doesNotMatch(src, /function loopBound\b/, "one copy, in src/godot/gdscript.mjs");
+  // 64 x 64 set_pixel calls are under the rule's 16384; 256 x 256 are over it.
+  const small = scripts({ "p.gd": gd("extends Node", "", "func paint(img: Image) -> void:", "\tfor x in range(64):", "\t\tfor y in 64:", "\t\t\timg.set_pixel(x, y, Color.RED)") });
+  quiet(small, "script/image-pixel-loop", "4096 calls");
+  const large = scripts({ "p.gd": gd("extends Node", "", "func paint(img: Image) -> void:", "\tfor x in range(256):", "\t\tfor y in 256:", "\t\t\timg.set_pixel(x, y, Color.RED)") });
+  assert.ok(large.has("script/image-pixel-loop"), "65536 calls");
+});

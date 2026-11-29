@@ -10,7 +10,8 @@ import { Project } from "../src/project.mjs";
 import { analyzeScripts, physicsCallsOutsidePhysics } from "../src/analyze/scripts.mjs";
 import { recommendedSettings, anisotropicUse } from "../src/analyze/settings.mjs";
 import { paraboloidCandidate, rangeable, PARABOLOID_MAX_RANGE } from "../src/analyze/world.mjs";
-import { call, demo, read } from "./helpers.mjs";
+import { call, demo, read, snapshot } from "./helpers.mjs";
+import { lodsSkipped, SKINNED_LOD_MIN_TRIANGLES } from "../src/fix/settings.mjs";
 
 // ---- fixtures -------------------------------------------------------------------------------------------------------
 
@@ -222,6 +223,131 @@ test("world/heavy-meshes: quiet for a model imported with LODs, and settled by t
   } finally {
     on.cleanup();
     off.cleanup();
+  }
+});
+
+// ---- models/lods-disabled and the lods fix ---------------------------------------------------------------------------
+
+/** A glTF model of `triangles` triangles; `skinned` gives its mesh node a skin with one joint. */
+function modelGltf(name, triangles, { skinned = false } = {}) {
+  return JSON.stringify({
+    asset: { version: "2.0" },
+    scene: 0,
+    scenes: [{ nodes: skinned ? [0, 1] : [0] }],
+    nodes: [{ name, mesh: 0, ...(skinned ? { skin: 0 } : {}) }, ...(skinned ? [{ name: "Bone" }] : [])],
+    ...(skinned ? { skins: [{ joints: [1] }] } : {}),
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    accessors: [{ componentType: 5126, count: triangles, type: "VEC3", min: [-1, 0, -1], max: [1, 2, 1] }, { componentType: 5125, count: triangles * 3, type: "SCALAR" }],
+  });
+}
+function modelsScene(files) {
+  let sc = `[gd_scene load_steps=${files.length + 1} format=3]\n`;
+  files.forEach((f, i) => (sc += `\n[ext_resource type="PackedScene" path="res://${f}" id="${i + 1}"]\n`));
+  sc += `\n[node name="Main" type="Node3D"]\n`;
+  files.forEach((f, i) => (sc += `\n[node name="M${i}" parent="." instance=ExtResource("${i + 1}")]\n${xf(i * 10, 0)}\n`));
+  return sc;
+}
+
+test("lodsSkipped: skinned models under 20k triangles, the ones the lods fix leaves alone", () => {
+  assert.equal(SKINNED_LOD_MIN_TRIANGLES, 20000);
+  assert.equal(lodsSkipped({ skins: 1, triangles: 19999 }), true);
+  assert.equal(lodsSkipped({ skins: 2, triangles: 20000 }), false);
+  assert.equal(lodsSkipped({ skins: 0, triangles: 500 }), false);
+  assert.equal(lodsSkipped({}), false);
+});
+
+test("models/lods-disabled lists what the lods fix settles: audit -> fix lods -> quiet -> undo -> back; a small skinned model is left to both", () => {
+  const files = {
+    "statue.gltf": modelGltf("Statue", 8000),
+    "statue.gltf.import": modelImport("statue.gltf", false),
+    "dragon.gltf": modelGltf("Dragon", 30000, { skinned: true }),
+    "dragon.gltf.import": modelImport("dragon.gltf", false),
+    "hero.gltf": modelGltf("Hero", 12000, { skinned: true }),
+    "hero.gltf.import": modelImport("hero.gltf", false),
+    "main.tscn": modelsScene(["statue.gltf", "dragon.gltf", "hero.gltf"]),
+  };
+  const p = project(files);
+  // Only the small skinned model: nothing to report, and the fix has nothing to do.
+  const onlyHero = project({ "hero.gltf": files["hero.gltf"], "hero.gltf.import": files["hero.gltf.import"], "main.tscn": modelsScene(["hero.gltf"]) });
+  try {
+    const a = audit(p.dir);
+    const f = find(a, "models/lods-disabled");
+    assert.deepEqual(f.evidence.map((e) => e.file), ["dragon.gltf", "statue.gltf"], "largest first; the 12k skinned hero is not listed");
+    assert.match(f.title, /^2 models/);
+    assert.deepEqual(f.fix, { fix: "lods" });
+    const before = snapshot(p.dir);
+    const { result, after } = runStep(p.dir, a, "models/lods-disabled");
+    assert.deepEqual(result.files.map((x) => x.file).sort(), ["dragon.gltf", "statue.gltf"], "the fix turns LODs on for exactly the listed models");
+    assert.equal(find(after, "models/lods-disabled"), undefined, "the step settles the finding");
+    assert.match(read(p.dir, "hero.gltf.import"), /meshes\/generate_lods=false/, "the hero keeps its import");
+    assert.match(read(p.dir, "dragon.gltf.import"), /meshes\/generate_lods=true/);
+    assert.deepEqual(call("optimizer_fix", { project: p.dir, fix: "lods" }).files_changed, [], "a second run changes nothing");
+    call("optimizer_undo", { project: p.dir });
+    assert.deepEqual(snapshot(p.dir), before, "undo restores every byte");
+    assert.deepEqual(find(audit(p.dir), "models/lods-disabled").evidence.map((e) => e.file), ["dragon.gltf", "statue.gltf"], "and the finding is back");
+
+    assert.equal(find(audit(onlyHero.dir), "models/lods-disabled"), undefined);
+    assert.equal(call("optimizer_fix", { project: onlyHero.dir, fix: "lods", dry_run: true }).result.models, 0);
+  } finally {
+    p.cleanup();
+    onlyHero.cleanup();
+  }
+});
+
+// ---- settings/recommended and the settings fix: the audit's own context ------------------------------------------------
+
+const gdLines = (...lines) => lines.join("\n") + "\n";
+const settingsOf = (r) => r.evidence.map((e) => [e.setting, e.set]);
+
+test("the settings fix writes exactly what settings/recommended lists: a world built from code", () => {
+  const p = project({
+    "main.tscn": `[gd_scene load_steps=2 format=3]\n\n[ext_resource type="Script" path="res://world.gd" id="1"]\n\n[node name="Main" type="Node3D"]\nscript = ExtResource("1")\n`,
+    "world.gd": gdLines("extends Node3D", "", "func _ready() -> void:", "\tvar box := BoxMesh.new()", "\tfor i in 5000:", "\t\tvar m := MeshInstance3D.new()", "\t\tm.mesh = box", "\t\tm.position = Vector3(i % 100, 0, i / 100) * 8.0", "\t\tadd_child(m)"),
+  });
+  try {
+    const a = audit(p.dir);
+    assert.ok(find(a, "script/mesh-node-per-object"), "the world is built in a loop");
+    // The context of the settings rules rides along, but stays out of the JSON.
+    assert.deepEqual(a.ctx, { is3d: true, openWorld: true, manyBodies: false, hasQualityKit: false, target: "desktop" });
+    assert.ok(!Object.keys(a).includes("ctx") && !("ctx" in JSON.parse(JSON.stringify(a))));
+    const rec = find(a, "settings/recommended");
+    assert.match(rec.detail, /with an open world/);
+    const listed = settingsOf(rec);
+    assert.ok(listed.some(([k, v]) => k === "rendering/limits/spatial_indexer/threaded_cull_minimum_instances" && v === 500), JSON.stringify(listed));
+    const { result, after } = runStep(p.dir, a, "settings/recommended");
+    assert.deepEqual(result.settings.map((x) => [x.setting, x.to]), listed, "the fix writes the list, no more and no less");
+    assert.equal(find(after, "settings/recommended"), undefined);
+  } finally {
+    p.cleanup();
+  }
+});
+
+test("the settings fix writes exactly what settings/recommended lists: a 2D game for phones, through the plan's step", () => {
+  const presets = `[preset.0]\n\nname="Android"\nplatform="Android"\n\n[preset.0.options]\n\ngradle_build/use_gradle_build=false\n`;
+  const p = project({ "main.tscn": `[gd_scene format=3]\n\n[node name="Main" type="Node2D"]\n\n[node name="S" type="Sprite2D" parent="."]\n`, "export_presets.cfg": presets });
+  try {
+    const mobile = () => call("optimizer_audit", { project: p.dir, detail: "full", target: "mobile" });
+    const a = mobile();
+    assert.equal(a.ctx.is3d, false);
+    assert.equal(a.ctx.target, "mobile");
+    const rec = find(a, "settings/recommended");
+    const listed = settingsOf(rec);
+    assert.deepEqual(listed, [["rendering/textures/vram_compression/import_etc2_astc", true]], "a 2D game: the target's needs only");
+    const step = stepFor(a, "settings/recommended");
+    assert.deepEqual(step.args, { project: p.dir, fix: "settings", target: "mobile" }, "the step carries the audit's target");
+    assert.match(step.cli, / --target mobile$/);
+    const before = snapshot(p.dir);
+    const r = call("optimizer_fix", step.args);
+    assert.deepEqual(r.result.settings.map((x) => [x.setting, x.to]), listed);
+    const text = read(p.dir, "project.godot");
+    for (const k of ["occlusion_culling", "import_s3tc_bptc", "use_debanding"]) assert.ok(!text.includes(k), `no 3D setting in a 2D game: ${k}`);
+    assert.equal(find(mobile(), "settings/recommended"), undefined);
+    call("optimizer_undo", { project: p.dir });
+    assert.deepEqual(snapshot(p.dir), before);
+    // Without a target the audit and its step are the desktop ones, as before.
+    assert.deepEqual(stepFor(audit(p.dir), "settings/recommended")?.args ?? { project: p.dir, fix: "settings" }, { project: p.dir, fix: "settings" });
+  } finally {
+    p.cleanup();
   }
 });
 

@@ -412,7 +412,9 @@ test("status: the findings baseline is reported, and a note only when it is igno
 
     // State that is not ignored: the note says what to commit instead.
     writeFileSync(join(t.dir, ".gitignore"), "");
-    call("optimizer_fix", { project: t.dir, fix: "settings" });
+    // A 2D project: settings/recommended lists nothing, so the settings fix writes nothing either. Physics does.
+    assert.deepEqual(call("optimizer_fix", { project: t.dir, fix: "settings" }).files_changed, []);
+    assert.deepEqual(call("optimizer_fix", { project: t.dir, fix: "physics" }).files_changed, ["project.godot"]);
     s = await status();
     assert.ok(s.notes.some((n) => /Add \.gameoptimizer\/ to \.gitignore.*gameoptimizer\.baseline\.json/.test(n)), JSON.stringify(s.notes));
   } finally {

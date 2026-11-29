@@ -8,6 +8,7 @@ extends SceneTree
 ##   --go-scene=res://x.tscn   scene to start (default: the project's main scene)
 ##   --go-seconds=20           how long the world gets to build before it is counted (wall clock)
 ##   --go-frames=120           and at least this many frames
+##   --go-renderer=<method>    the --rendering-method the run forced: the report's renderer on Godot 4.3
 ##
 ## It has no dependencies: one file, any Godot 4.3+ project.
 
@@ -211,27 +212,34 @@ static func bytes_per_pixel(format: int) -> float:
 	return 4.0
 
 
-## RenderingServer.get_current_rendering_method() exists since Godot 4.4. On 4.3 the method is worked out the way
-## the engine picks it at start-up (main/main.cpp): --rendering-method, else what --rendering-driver implies, else
-## the project setting with its feature overrides (.mobile, .web); a RenderingDevice that could not be created means
-## the engine fell back to OpenGL. `ask_engine` false skips the engine call (the self-test compares both).
-static func _detect_rendering_method(ask_engine: bool = true) -> String:
+## The renderer in use. RenderingServer.get_current_rendering_method() exists since Godot 4.4; Godot 4.3 has no call
+## for it, and OS.get_cmdline_args() cannot tell either: the engine takes --rendering-method and --rendering-driver
+## for itself (main/main.cpp leaves them out of the arguments scripts see). So on 4.3, in this order: the
+## --go-renderer=<method> user argument that optimizer_bench and optimizer_census pass with the --rendering-method
+## they force; else rendering/renderer/rendering_method with the override the engine reads on this platform
+## (get_setting_with_override applies .mobile and .web where OS.has_feature says so, as GLOBAL_GET does in main.cpp).
+## With a display the RenderingDevice settles Compatibility: get_rendering_device() is null for OpenGL and set for
+## Forward+ and Mobile. `ask_engine` false skips the engine call and `user_args` stands in for
+## OS.get_cmdline_user_args() when it is not empty (the self-test checks both ways).
+static func _detect_rendering_method(ask_engine: bool = true, user_args: PackedStringArray = PackedStringArray()) -> String:
 	if ask_engine and RenderingServer.has_method(&"get_current_rendering_method"):
 		return str(RenderingServer.call(&"get_current_rendering_method"))
 	var method := ""
-	var driver := ""
-	var args := OS.get_cmdline_args()
-	for index: int in args.size() - 1:
-		if args[index] == "--rendering-method":
-			method = args[index + 1]
-		elif args[index] == "--rendering-driver":
-			driver = args[index + 1]
-	if method == "" and driver != "":
-		method = "gl_compatibility" if driver.begins_with("opengl3") else "forward_plus"
+	var args: PackedStringArray = user_args if not user_args.is_empty() else OS.get_cmdline_user_args()
+	for arg: String in args:
+		if arg.begins_with("--go-renderer="):
+			var value := arg.trim_prefix("--go-renderer=")
+			if value in ["forward_plus", "mobile", "gl_compatibility"]:
+				method = value
 	if method == "":
 		method = str(ProjectSettings.get_setting_with_override("rendering/renderer/rendering_method"))
-	if method != "gl_compatibility" and DisplayServer.get_name() != "headless" and RenderingServer.get_rendering_device() == null:
-		method = "gl_compatibility"
+	if DisplayServer.get_name() != "headless":
+		if RenderingServer.get_rendering_device() == null:
+			method = "gl_compatibility"
+		elif method == "gl_compatibility":
+			# A RenderingDevice is Forward+ or Mobile: on 4.3, --rendering-driver vulkan or d3d12 without a method
+			# means Forward+ (main.cpp).
+			method = "forward_plus"
 	return method
 
 

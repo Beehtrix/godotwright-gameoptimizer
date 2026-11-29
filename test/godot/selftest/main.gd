@@ -87,6 +87,18 @@ func _selftest() -> void:
 	var method := GOQuality._rendering_method()
 	_check(method != "" and GOQuality._detect_rendering_method(false) == method and GOProbe._detect_rendering_method(false) == method \
 			and Census._detect_rendering_method(false) == method, "renderer worked out without get_current_rendering_method: %s" % method)
+	# Godot 4.3 keeps --rendering-method out of OS.get_cmdline_args(): bench passes the method it forced as
+	# --go-renderer, and the 4.3 way takes it (as it is, unless a display without a RenderingDevice says OpenGL).
+	# An unknown value, or none, leaves the project setting to decide.
+	var forced := PackedStringArray(["--selftest", "--go-renderer=mobile"])
+	var unknown := PackedStringArray(["--selftest", "--go-renderer=vulkan"])
+	var mobile := "mobile" if DisplayServer.get_name() == "headless" or RenderingServer.get_rendering_device() != null else "gl_compatibility"
+	var from_args := [GOQuality._detect_rendering_method(false, forced), GOProbe._detect_rendering_method(false, forced),
+			Census._detect_rendering_method(false, forced)]
+	var ignored := [GOQuality._detect_rendering_method(false, unknown), GOProbe._detect_rendering_method(false, unknown),
+			Census._detect_rendering_method(false, unknown)]
+	_check(from_args == [mobile, mobile, mobile] and ignored == [method, method, method],
+			"renderer from --go-renderer the 4.3 way: %s, an unknown value ignored: %s" % [from_args, ignored])
 
 	# GOGovernor without a tier writes the scale itself; stop() puts the one from before start() back.
 	var scale_before := get_viewport().scaling_3d_scale

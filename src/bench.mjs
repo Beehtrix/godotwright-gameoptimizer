@@ -404,6 +404,9 @@ export async function bench(root, options = {}) {
       args.push(`--go-shots=${shotsDir}`);
     }
     if (options.tier) args.push(`--go-tier=${options.tier}`);
+    // Godot 4.3 has no RenderingServer.get_current_rendering_method() and keeps --rendering-method from the scripts'
+    // OS.get_cmdline_args(): the probe and GOQuality read the method that was forced from here.
+    if (options.renderer) args.push(`--go-renderer=${options.renderer}`);
     const [cmd, full] = wrapDisplay(godot, args, options.headless);
     if (!options.headless && cmd === godot && full[0] === "--headless") notes.push("No display and no xvfb-run: Godot ran headless, so this run has no screenshots and no GPU numbers. Install xvfb (xvfb-run) or run where there is a display.");
     const started = Date.now();

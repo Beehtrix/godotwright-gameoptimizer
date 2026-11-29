@@ -12,6 +12,7 @@ import { ResourceFile } from "../src/godot/tscn.mjs";
 import { Project } from "../src/project.mjs";
 import { undo } from "../src/journal.mjs";
 import { hasOrigin } from "../src/fix/origin.mjs";
+import { analyzeCensus } from "../src/census.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const KIT = join(here, "..", "runtime", "addons", "gameoptimizer");
@@ -230,6 +231,59 @@ test("hasOrigin: true once the scene runs GOOrigin or a game script adds it; not
   } finally {
     d.cleanup();
   }
+});
+
+test("world/far-from-origin: audit -> install -> fix origin -> audit quiet -> undo -> the finding is back", () => {
+  // A rock 12 km out: content far from the origin, in the scene the fix edits.
+  const far = WORLD.replace('[node name="Camera" type="Camera3D" parent="Player"]\n', '[node name="Camera" type="Camera3D" parent="Player"]\n\n[node name="FarRock" type="MeshInstance3D" parent="."]\ntransform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 12000, 0, -3000)\nmesh = SubResource("BoxMesh_1")\n');
+  assert.notEqual(far, WORLD);
+  const d = project({ [SCENE]: far }, { install: false });
+  try {
+    const audit = () => call("optimizer_audit", { project: d.dir, detail: "full" });
+    const finding = (a) => a.findings.find((f) => f.id === "world/far-from-origin");
+    let a = audit();
+    const f = finding(a);
+    assert.ok(f, "12 km out is far from the origin");
+    assert.equal(f.severity, "medium");
+    assert.deepEqual(f.fix, { fix: "origin", scene: SCENE });
+    assert.equal(f.risk, "structural");
+    assert.match(f.detail, /GOOrigin/);
+    assert.match(f.detail, /origin fix/);
+    assert.ok(!a.plan.manual.includes("world/far-from-origin"), "a fix settles it now: no longer manual work");
+    const step = a.plan.steps.find((s) => s.settles.includes("world/far-from-origin"));
+    assert.deepEqual(step.args, { project: d.dir, fix: "origin", scene: SCENE });
+    assert.equal(step.risk, "structural");
+    const install = a.plan.steps.find((s) => s.args.fix === "install");
+    assert.ok(install && install.step < step.step, "install comes before origin in the plan");
+
+    // The plan, step by step: the kit, then the floating origin.
+    call("optimizer_fix", install.args);
+    assert.ok(finding(audit()), "the kit alone does not shift the origin");
+    const before = snapshot(d.dir);
+    const r = call("optimizer_fix", step.args);
+    assert.equal(r.result.added, 1);
+    a = audit();
+    assert.equal(finding(a), undefined, "quiet with a GOOrigin in the scene");
+    assert.ok(!a.plan.steps.some((s) => s.args.fix === "origin"), "and the plan has no origin step any more");
+
+    // Undo gives every byte back, and the finding with it.
+    assert.equal(call("optimizer_undo", { project: d.dir, id: r.journal }).undone, r.journal);
+    assert.deepEqual(snapshot(d.dir), before);
+    assert.deepEqual(finding(audit()), f, "the same finding as before the fix");
+  } finally {
+    d.cleanup();
+  }
+});
+
+test("explain precision and the census finding name GOOrigin and the origin fix", () => {
+  const e = call("optimizer_explain", { topic: "world/far-from-origin" });
+  assert.equal(e.title, "Large worlds and float precision");
+  assert.match(e.text, /GOOrigin/);
+  assert.match(e.text, /optimizer_fix origin/);
+  const live = analyzeCensus({ extent: { farthest_from_origin: 12000 } }).find((x) => x.id === "live/far-from-origin");
+  assert.equal(live.fix, null, "a world built from code has no scene for the fix to edit");
+  assert.match(live.detail, /GOOrigin/);
+  assert.match(live.detail, /optimizer_fix origin/);
 });
 
 // ---------------------------------------------------------------------------------------------------------------

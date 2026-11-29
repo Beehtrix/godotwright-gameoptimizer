@@ -1,5 +1,6 @@
 // Rules over the flattened world: draw calls, instancing, visibility ranges, shadows, lights, physics, streaming.
 import { aabbRadius, aabbCenter } from "../godot/variant.mjs";
+import { hasOrigin } from "../fix/origin.mjs";
 
 const fmt = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? Math.round(n / 1e3) + "k" : String(Math.round(n)));
 
@@ -295,7 +296,8 @@ export function analyzeWorld(flat, summary, map, project) {
   // ---- scale ------------------------------------------------------------------------------------------------------
   if (summary.bounds) {
     const reach = Math.max(Math.abs(summary.bounds[0]), Math.abs(summary.bounds[3]), Math.abs(summary.bounds[2]), Math.abs(summary.bounds[5]));
-    if (reach > 8000) add({ id: "world/far-from-origin", severity: reach > 20000 ? "high" : "medium", category: "precision", title: `Content up to ${fmt(reach)} m from the origin`, detail: "With single-precision floats, positions lose accuracy with distance: around 8 km shadows, physics and vertex positions start to jitter. Shift the origin as the player moves (move the world root so the camera stays near 0,0,0; GOStreamer chunks follow their parent), or use a double-precision build of Godot.", fix: null, risk: "none" });
+    // Quiet once the world has a floating origin: a GOOrigin node in this scene, or a game script that adds one.
+    if (reach > 8000 && !hasOrigin(project, scene)) add({ id: "world/far-from-origin", severity: reach > 20000 ? "high" : "medium", category: "precision", title: `Content up to ${fmt(reach)} m from the origin`, detail: "With single-precision floats, positions lose accuracy with distance: around 8 km shadows, physics and vertex positions start to jitter. The origin fix adds a GOOrigin node (the runtime kit's floating origin; run install first) under the scene's root: when the camera gets farther than its threshold (2000 m) from the origin, it moves the world back so the camera stays near 0,0,0, and GOStreamer chunks keep what they loaded. Positions your scripts keep themselves (waypoints, saves, network state) must follow GOOrigin.origin_shifted. The other way is a double-precision build of Godot, with its export templates and every GDExtension.", fix: { fix: "origin", scene }, risk: "structural" });
   }
   const loose = flat.objects.filter((o) => o.depth === 0 && (o.kind === "mesh" || o.kind === "instance" || o.kind === "multimesh")).length;
   if (extent >= 500 && loose >= 400) {

@@ -1,5 +1,5 @@
 // GDScript rules: per-frame work, main-thread hitches and code that builds the world one node at a time.
-import { scanScript } from "../godot/gdscript.mjs";
+import { scanScript, loopBound } from "../godot/gdscript.mjs";
 
 const RULES = [
   // Per-frame lookups.
@@ -46,6 +46,8 @@ const SPACE_STATE = /\bdirect_space_state\b|\bget_direct_space_state\(|\bget_spa
 const THROTTLE = /[<>%]|just_pressed|just_released|dirty|changed|pending|request/;
 // `if not Engine.is_editor_hint(): return`: in the game the function stops here, so the rest runs in the editor only.
 const NOT_EDITOR = /^\s*(?:not\s+|!\s*)Engine\.is_editor_hint\(\)\s*$/;
+// The first word of a block header that annotate() follows over continuation lines.
+const BLOCK_KEYWORD = /^(if|elif|else|match|for|while)\b/;
 // Scopes of code that runs every frame: editor-only code there is not the game's frame.
 const PER_FRAME = new Set(["hot", "hot-direct", "frame", "hot-loop"]);
 const SCOPES = {
@@ -69,40 +71,36 @@ function blockColon(code) {
   return -1;
 }
 
-// Iterations of a for loop when the header says (range(64), range(2, 10), 8); Infinity otherwise.
-function loopBound(code) {
-  const it = /^for\b.*?\bin\s+(.+):$/.exec(code)?.[1].trim() ?? "";
-  if (/^\d+$/.test(it)) return Number(it);
-  const r = /^range\(\s*(\d+)\s*(?:,\s*(\d+)\s*(?:,\s*(\d+)\s*)?)?\)$/.exec(it);
-  if (!r) return Infinity;
-  if (r[2] === undefined) return Number(r[1]);
-  const step = Number(r[3] ?? 1);
-  return step > 0 ? Math.max(0, Math.ceil((Number(r[2]) - Number(r[1])) / step)) : Infinity;
-}
-
 const calls = (a) => a.loops.reduce((n, b) => n * b, 1);
 
 /**
  * Per line of a function: `free`, the code that runs on every call (empty under an if, elif, else, match or lambda,
- * or after a throttling early return); `loops`, the bounds of the enclosing loops; `editor`, inside
- * `if Engine.is_editor_hint()`; `thread`, inside a lambda handed to a thread.
+ * or after a throttling early return); `depth`, how many blocks (if, elif, else, match and its branches, for, while,
+ * a lambda) the line is inside, 0 at the top level of the function whatever its indentation; `loops`, the bounds of
+ * the enclosing loops; `editor`, inside `if Engine.is_editor_hint()`; `thread`, inside a lambda handed to a thread.
  */
 function annotate(fn) {
   const out = [];
   const stack = []; // open blocks: {indent, kind, cond, bound}
   let throttled = false;
   let editorOnly = false; // after `if not Engine.is_editor_hint(): return` at the top of the function
+  // An if, elif, else, match, for or while header that goes on over more lines (inside brackets, after a
+  // backslash): the indent of its first line and its code so far, until the line that ends it with a colon.
+  let open = null;
   for (const l of fn.lines) {
     while (stack.length && l.indent <= stack[stack.length - 1].indent) stack.pop();
     const code = l.code.trim();
-    const kw = /^(if|elif|else|match|for|while)\b/.exec(code)?.[1] ?? null;
+    // `head`: the header this line ends, when it ends one; a one-line header is the line itself.
+    const head = l.cont && open ? { indent: open.indent, code: `${open.code} ${code}` } : { indent: l.indent, code };
+    open = (l.cont && open) || BLOCK_KEYWORD.test(code) ? (code.endsWith(":") ? null : head) : null;
+    const kw = BLOCK_KEYWORD.exec(code)?.[1] ?? null;
     const colon = kw === "if" ? blockColon(code) : -1;
     const guarded = throttled || stack.some((b) => b.kind !== "loop" && b.kind !== "other");
     let free = guarded || kw === "elif" || kw === "else" ? "" : colon >= 0 ? code.slice(0, colon) : code;
     const lambda = free.search(/\bfunc\b/);
     if (lambda >= 0) free = free.slice(0, lambda); // a lambda body runs later, not now
     const editorIf = kw === "if" && /^if\s+Engine\.is_editor_hint\(\)\s*:/.test(code);
-    out.push({ free, loops: stack.filter((b) => b.kind === "loop").map((b) => b.bound), editor: editorOnly || editorIf || stack.some((b) => b.kind === "editor"), thread: stack.some((b) => b.kind === "thread") });
+    out.push({ free, depth: stack.length, loops: stack.filter((b) => b.kind === "loop").map((b) => b.bound), editor: editorOnly || editorIf || stack.some((b) => b.kind === "editor"), thread: stack.some((b) => b.kind === "thread") });
     const cond = colon >= 0 ? code.slice(2, colon) : "";
     const returns = colon >= 0 && /^return\b/.test(code.slice(colon + 1).trim());
     if (returns && THROTTLE.test(cond)) throttled = true;
@@ -111,12 +109,18 @@ function annotate(fn) {
     if (/^return\b/.test(code) && inner?.kind === "cond" && THROTTLE.test(inner.cond)) throttled = true;
     if (/^return\b/.test(code) && stack.length === 1 && inner.kind === "cond" && inner.kw === "if" && NOT_EDITOR.test(inner.cond)) editorOnly = true;
     if (!code.endsWith(":")) continue;
+    // A header over several lines (`if (a\n\t\t\tand b):`) opens its block at the indent of its first line, as the
+    // kind of block that line starts, so its body is inside it whatever the continuation's indent.
+    const text = head.code;
+    const hkw = BLOCK_KEYWORD.exec(text)?.[1] ?? null;
+    const hcolon = hkw === "if" ? blockColon(text) : -1;
+    const hcond = hcolon >= 0 ? text.slice(2, hcolon) : "";
     let kind = "other";
-    if (/\bfunc\b/.test(code)) kind = /(?:\.start|\badd_task|\badd_group_task)\(\s*func\b/.test(code) ? "thread" : "lambda";
-    else if (editorIf) kind = "editor";
-    else if (kw === "for" || kw === "while") kind = "loop";
-    else if (kw) kind = "cond";
-    stack.push({ indent: l.indent, kind, kw, cond, bound: kw === "for" ? loopBound(code) : Infinity });
+    if (/\bfunc\b/.test(text)) kind = /(?:\.start|\badd_task|\badd_group_task)\(\s*func\b/.test(text) ? "thread" : "lambda";
+    else if (hkw === "if" && /^if\s+Engine\.is_editor_hint\(\)\s*:/.test(text)) kind = "editor";
+    else if (hkw === "for" || hkw === "while") kind = "loop";
+    else if (hkw) kind = "cond";
+    stack.push({ indent: head.indent, kind, kw: hkw, cond: hcond, bound: hkw === "for" ? loopBound(text) : Infinity });
   }
   return out;
 }
@@ -289,7 +293,10 @@ export function analyzeScripts(project, { maxFiles = 4000 } = {}) {
           // a throttling return) counts, so a debug print behind a key press is quiet and one in a loop is not.
           const part = r.scope === "frame" || r.skipIfGuarded ? s.a.free : l.code;
           if (!r.re.test(part) && !instance.get(r.id)?.test(part)) continue;
-          if (r.unguardedOnly && l.indent > fn.indent + 4) continue; // only at the top level of the function
+          // unguardedOnly: only at the top level of the function, by block and not by column (two-space and
+          // eight-space indents too): not inside an if, match, loop or lambda block, not the body of a one-line
+          // `if x: ...`, a lambda or after a throttling return (all three are left out of `free`).
+          if (r.unguardedOnly && (s.a.depth > 0 || !r.re.test(s.a.free))) continue;
           if (r.id === "script/lookup-every-frame" && /@onready|\bvar\s+\w+\s*:?=.*\bif\b/.test(l.code)) continue;
           // A load() in a helper that a per-frame function calls is often a cached lookup: report it apart, lower.
           const id = r.id === "script/load-in-frame" && !direct ? "script/load-reachable-from-frame" : r.id;

@@ -18,6 +18,7 @@ import { analyze as analyzeLoadTime } from "./analyze/loadtime.mjs";
 import { analyze as analyzeTargets } from "./analyze/targets.mjs";
 import { analyze as analyzeExport } from "./analyze/export.mjs";
 import { analyze as analyzeRuntime } from "./analyze/runtime.mjs";
+import { runBound } from "./bench.mjs";
 
 /** Rule families that see the whole project: each gets (project, ctx) and returns findings. */
 const FAMILIES = [analyzeAudio, analyzeMaterials, analyzeEnvironment, analyzeCanvas, analyzePhysics, analyzeLoadTime, analyzeTargets, analyzeRuntime, analyzeExport];
@@ -87,7 +88,10 @@ export function audit(root, options = {}) {
   findings.push(...scripts.findings);
   if (!openWorld && scripts.findings.some((f) => f.id === "script/mesh-node-per-object" || f.id === "script/mesh-built-on-main-thread")) openWorld = true; // a world built from code
   const hasQualityKit = project.exists("addons/gameoptimizer/go_quality.gd");
-  findings.push(...analyzeSettings(project, { is3d, openWorld, manyBodies, hasQualityKit, target }));
+  // What the settings rules saw: the settings fix recommends from the same (audit().ctx), so it writes what
+  // settings/recommended lists.
+  const settingsCtx = { is3d, openWorld, manyBodies, hasQualityKit, target };
+  findings.push(...analyzeSettings(project, settingsCtx));
   findings.push(...analyzeShaders(project));
   const ctx = { is3d, openWorld, manyBodies, hasQualityKit, target, config, world, scenes: flats };
   for (const family of FAMILIES) findings.push(...family(project, ctx));
@@ -101,7 +105,7 @@ export function audit(root, options = {}) {
   findings.forEach((f, i) => (f.n = i + 1));
   const counts = { high: 0, medium: 0, low: 0, info: 0 };
   for (const f of findings) counts[f.severity]++;
-  return {
+  const result = {
     project: { root: project.root, name: project.name, renderer: project.renderer, engine: project.engineVersion, main_scene: project.mainScene, files: project.files.length, scripts: scripts.scripts, target },
     scenes: sceneReports,
     textures: { count: tex.inventory.length, vram_mb: Math.round(tex.vramBytes / 1048576) },
@@ -109,9 +113,14 @@ export function audit(root, options = {}) {
     score: score(counts),
     findings,
     ...(kept.ignored.length ? { ignored: kept.ignored } : {}),
-    plan: plan(findings, project.root),
+    // A baseline benchmark run, when there is one, says what bounds the frame: the plan marks the steps that act on it.
+    // The settings step audits again for its context: it gets the target when it would not pick this one itself.
+    plan: plan(findings, project.root, runBound(project, "baseline"), target !== (config.target ?? "desktop") ? { settings: { target } } : {}),
     ms: Date.now() - started,
   };
+  // Not enumerable: the JSON of the audit stays as it was; the settings fix reads it.
+  Object.defineProperty(result, "ctx", { value: settingsCtx, enumerable: false });
+  return result;
 }
 
 function score(c) {
@@ -168,8 +177,12 @@ export function fixCommand(args) {
 /**
  * The fixes in the order to apply them, each with the findings it settles and how to verify it. Each step is a
  * ready call: `args` (with the project when `root` is given) and the same call as a command line in `cli`.
+ * `bound` is the frame-bound verdict of a measured run (bench.mjs frameBound, or runBound of the baseline): the plan
+ * then carries it as `measured` {bound, text, fixes}, and when it names one bound (not unknown, not mixed) the
+ * steps whose fix acts on that bound get `matters: true`. `stepArgs` adds arguments to the step of a fix, by fix
+ * name ({settings: {target: "mobile"}}).
  */
-export function plan(findings, root) {
+export function plan(findings, root, bound = null, stepArgs = {}) {
   const steps = new Map();
   for (const f of findings) {
     if (!f.fix) continue;
@@ -181,8 +194,10 @@ export function plan(findings, root) {
     if (f.risk && Object.keys(f.fix).some((k) => k !== "fix" && k !== "scene")) st.raised.push(f.risk);
   }
   const list = [...steps.values()].sort((a, b) => ORDER.indexOf(a.fix) - ORDER.indexOf(b.fix));
+  const fixes = Array.isArray(bound?.fixes) ? bound.fixes : [];
+  const decisive = !!bound && bound.bound !== "unknown" && bound.bound !== "mixed";
   const out = list.map((s, i) => {
-    const args = { ...(root ? { project: root } : {}), fix: s.fix, ...s.args };
+    const args = { ...(root ? { project: root } : {}), fix: s.fix, ...s.args, ...(stepArgs[s.fix] ?? {}) };
     return {
       step: i + 1,
       title: STEP[s.fix].title + (s.scene ? ` (${s.scene})` : ""),
@@ -191,9 +206,11 @@ export function plan(findings, root) {
       cli: fixCommand(args),
       settles: s.findings,
       risk: stepRisk(STEP[s.fix].risk, s.raised),
+      ...(decisive && fixes.includes(s.fix) ? { matters: true } : {}),
       ...(s.fix === "instancing" && !findings.some((f) => f.id === "world/repeated-mesh-nodes" && f.severity === "high") ? { optional: true, when: "Skip it unless node count or load time is the problem: Forward+ already batches identical meshes, and partition streams them as they are." } : {}),
     };
   });
   const manual = findings.filter((f) => !f.fix && f.severity !== "info").map((f) => f.id);
-  return { steps: out, manual, verify: "After each step: optimizer_bench with the same route, then optimizer_compare against the baseline. Undo a step that made it worse with optimizer_undo." };
+  const measured = bound ? { measured: { bound: bound.bound, text: bound.text, fixes } } : {};
+  return { steps: out, manual, verify: "After each step: optimizer_bench with the same route, then optimizer_compare against the baseline. Undo a step that made it worse with optimizer_undo.", ...measured };
 }

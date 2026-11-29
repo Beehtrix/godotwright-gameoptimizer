@@ -101,9 +101,11 @@ function text(command, r, tool) {
       if (f.fix) L.push(`       fix: ${fixCommand({ project: r.project.root, ...f.fix })}`);
       L.push("");
     }
+    // The verdict of the baseline run (what bounds the frame) comes first: it says which steps matter most.
+    if (r.plan.measured) L.push(`Measured (baseline run): ${r.plan.measured.text}`, "");
     if (r.plan.steps.length) {
       L.push("Plan:");
-      for (const s of r.plan.steps) L.push(`  ${s.step}. ${s.optional ? "(optional) " : ""}${s.title}\n     ${s.cli}   (${s.risk})`);
+      for (const s of r.plan.steps) L.push(`  ${s.step}. ${s.optional ? "(optional) " : ""}${s.matters ? "(matters for the measured bound) " : ""}${s.title}\n     ${s.cli}   (${s.risk})`);
       L.push("", "Measure first: gameoptimizer bench --label baseline. After each step: bench --label <name>, compare <name>.");
     }
     return L.join("\n");
@@ -115,7 +117,9 @@ function text(command, r, tool) {
     return L.join("\n");
   }
   if (command === "compare") {
-    L.push(`${r.run} against ${r.baseline}: ${r.verdict}`, `performance: ${r.performance}   picture: ${r.visual}${r.worst_picture_change_percent != null ? ` (worst station ${r.worst_picture_change_percent}% of pixels changed)` : ""}`, "");
+    L.push(`${r.run} against ${r.baseline}: ${r.verdict}`, `performance: ${r.performance}   picture: ${r.visual}${r.worst_picture_change_percent != null ? ` (worst station ${r.worst_picture_change_percent}% of pixels changed)` : ""}`);
+    if (r.frame?.text) L.push(`frame: ${r.frame.text}`);
+    L.push("");
     for (const m of r.metrics) L.push(`  ${m.metric.padEnd(26)} ${String(m.before).padStart(12)} -> ${String(m.after).padStart(12)}  ${(m.change_percent > 0 ? "+" : "") + m.change_percent}%  ${m.verdict}`);
     for (const w of r.warnings) L.push("", `note: ${w}`);
     return L.join("\n");

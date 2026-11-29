@@ -8,6 +8,9 @@ import { join } from "node:path";
 import { classifyFrame, compare, frameBound, runBound } from "../src/bench.mjs";
 import { Project } from "../src/project.mjs";
 import { toolByName } from "../src/tools.mjs";
+import { main as cliMain } from "../src/cli.mjs";
+import { demo } from "./helpers.mjs";
+import { EXPLAIN } from "../src/explain.mjs";
 
 const posix = process.platform === "win32" ? "shell scripts as fake Godot binaries need a POSIX shell" : false;
 const SETTINGS = 'config_version=5\n\n[application]\n\nconfig/name="Bound test"\nrun/main_scene="res://main.tscn"\n';
@@ -297,10 +300,154 @@ test("optimizer_bench: the verdict is in the output, per station and in next, an
     assert.match(r.stations[2].rule, /largest CPU part is script/);
     assert.equal(r.stations[0].shares.gpu, 0.9);
     assert.equal(r.stations[0].passes.shadow.draw_calls, 50);
+    // The parts of each station's frame (medians), which the explain texts send agents to.
+    assert.deepEqual([r.stations[0].timing.script_ms, r.stations[0].timing.physics_ms, r.stations[2].timing.script_ms], [2, 0, 9]);
     assert.equal(r.timing.gpu_ms.p50, 9);
     const saved = JSON.parse(readFileSync(join(t.dir, ".gameoptimizer", "bench", "baseline.json"), "utf8"));
     assert.equal(saved.bound.text, r.bound.text);
     assert.deepEqual(saved.bound.stations.map((s) => s.label), ["gpu", "gpu", "script"]);
+  } finally {
+    t.cleanup();
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+/** What a CLI command prints on stdout, and its exit code. */
+async function cli(argv) {
+  const write = process.stdout.write;
+  let out = "";
+  process.stdout.write = (chunk) => {
+    out += chunk;
+    return true;
+  };
+  let code;
+  try {
+    code = await cliMain(argv);
+  } finally {
+    process.stdout.write = write;
+  }
+  return { code, out };
+}
+
+test("audit: the plan carries the baseline's frame-bound verdict and marks the steps that act on it; the CLI prints it before the plan", async () => {
+  const d = demo();
+  try {
+    const run = () => toolByName.get("optimizer_audit").handler({ project: d.dir });
+    const marked = (a) => a.plan.steps.filter((x) => x.matters).map((x) => x.args.fix);
+    let a = run();
+    assert.equal(a.plan.measured, undefined, "no baseline run: no verdict");
+    assert.ok(a.plan.steps.every((x) => !("matters" in x)));
+    const fixes = a.plan.steps.map((x) => x.args.fix);
+    assert.ok(["settings", "textures", "lights", "ranges", "instancing", "partition"].every((f) => fixes.includes(f)), fixes.join(", "));
+
+    // GPU-bound: settings, textures, LODs, lights and ranges matter; the rest of the plan is still there, unmarked.
+    const gpu = parts(10, { gpu: 9, script: 2, render: 2, draw: 6 });
+    const base = report({ stations: [gpu, gpu, gpu] });
+    save(d.dir, "baseline", base);
+    a = run();
+    const want = frameBound(base);
+    assert.deepEqual(a.plan.measured, { bound: "gpu", text: want.text, fixes: ["settings", "textures", "lods", "lights", "ranges"] });
+    assert.deepEqual(marked(a), fixes.filter((f) => want.fixes.includes(f)));
+    assert.ok(marked(a).includes("settings") && marked(a).includes("ranges"));
+    assert.deepEqual(a.plan.steps.map((x) => x.args.fix), fixes, "the verdict marks steps, it does not reorder or drop them");
+
+    // CPU-bound in rendering: the steps that cut objects and draw calls matter instead.
+    const render = parts(12, { gpu: 5, script: 2, render: 8 });
+    save(d.dir, "baseline", report({ stations: [render, render] }));
+    a = run();
+    assert.equal(a.plan.measured.bound, "cpu-render");
+    assert.deepEqual(marked(a), fixes.filter((f) => ["ranges", "instancing", "partition", "policy"].includes(f)));
+
+    // Unknown (a software renderer) and mixed: the verdict is there, no step is marked.
+    save(d.dir, "baseline", report({ stations: [gpu, gpu], adapter: "llvmpipe (LLVM 15.0.7, 256 bits)" }));
+    a = run();
+    assert.equal(a.plan.measured.bound, "unknown");
+    assert.match(a.plan.measured.text, /software renderer/);
+    assert.deepEqual(marked(a), []);
+    const script = parts(12, { gpu: 4, script: 9, render: 1 });
+    save(d.dir, "baseline", report({ stations: [gpu, render, script] }));
+    a = run();
+    assert.equal(a.plan.measured.bound, "mixed");
+    assert.deepEqual(marked(a), []);
+
+    // The CLI: the verdict line, then the plan with the marked steps.
+    save(d.dir, "baseline", base);
+    const { code, out } = await cli(["audit", d.dir]);
+    assert.equal(code, 0);
+    const verdict = out.indexOf(`Measured (baseline run): ${want.text}`);
+    assert.ok(verdict > 0 && verdict < out.indexOf("\nPlan:"), out.slice(-2000));
+    assert.match(out, /\n {2}\d+\. \(matters for the measured bound\) Write the recommended project settings\n/);
+    assert.doesNotMatch(out, /\(matters for the measured bound\) Install the runtime kit/);
+  } finally {
+    d.cleanup();
+  }
+});
+
+test("compare: the CLI text has the frame line (what moved, and what bounds the frame)", async () => {
+  const t = tempProject();
+  try {
+    const before = parts(10, { gpu: 9, script: 3, physics: 0.5, render: 2, draw: 6 });
+    const faster = parts(7, { gpu: 6, script: 3, physics: 0.5, render: 1.8, draw: 3.5 });
+    save(t.dir, "baseline", report({ stations: [before, before] }));
+    save(t.dir, "shadows", report({ stations: [faster, faster] }));
+    const { out } = await cli(["compare", "shadows", t.dir]);
+    const lines = out.split("\n");
+    assert.match(lines[0], /^shadows against baseline: /);
+    assert.match(lines[1], /^performance: better/);
+    assert.equal(lines[2], "frame: The GPU part moved most: 9 -> 6 ms (-33.3%). Still GPU-bound at 2 of 2 stations.");
+    assert.equal(lines[3], "");
+    assert.match(lines[4], /^ {2}frame_ms p50/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("explain: the texts that send agents to the bench read timing.script_ms and timing.physics_ms, not process_ms", () => {
+  // process_ms is Performance.TIME_PROCESS: the slowest frame of the last second, rendering included.
+  for (const topic of ["scripts", "physics", "physics-at-scale"]) {
+    const all = `${EXPLAIN[topic].text} ${EXPLAIN[topic].check}`;
+    assert.match(all, /timing\.physics_ms/, topic);
+    assert.match(all, /stations\[\]\.timing/, topic);
+  }
+  for (const topic of ["scripts", "physics-at-scale"]) assert.match(EXPLAIN[topic].check, /timing\.script_ms/, topic);
+  // Anywhere else the report's top-level process_ms or physics_ms is named, it is named as what not to read.
+  for (const [topic, e] of Object.entries(EXPLAIN)) {
+    for (const sentence of `${e.text} ${e.check ?? ""}`.split(/(?<=\.) /)) {
+      if (/(?<!timing\.)\b(?:process_ms|physics_ms)\b/.test(sentence)) assert.match(sentence, /^Not the report's top-level/, `${topic}: ${sentence}`);
+    }
+  }
+});
+
+test("bench and census pass the method they force as --go-renderer, for Godot 4.3's probe (it cannot see --rendering-method)", { skip: posix }, async () => {
+  const { census } = await import("../src/census.mjs");
+  const t = tempProject();
+  const bin = mkdtempSync(join(tmpdir(), "go-bin-"));
+  try {
+    const log = join(bin, "args.log");
+    const canned = join(bin, "report.json");
+    writeFileSync(canned, JSON.stringify(report({ stations: [parts(10, { gpu: 9, script: 2, render: 2 })] })));
+    const godot = join(bin, "godot");
+    writeFileSync(godot, `#!/bin/sh\n: > "${log}"\nfor a in "$@"; do\n  echo "$a" >> "${log}"\n  case "$a" in\n    --go-probe=*) cp "${canned}" "\${a#--go-probe=}" ;;\n    --go-census=*) printf '{"version":1,"nodes":1}' > "\${a#--go-census=}" ;;\n  esac\ndone\nexit 0\n`);
+    chmodSync(godot, 0o755);
+    mkdirSync(join(t.dir, ".godot", "imported"), { recursive: true });
+    writeFileSync(join(t.dir, "main.tscn"), '[gd_scene format=3]\n\n[node name="Main" type="Node3D"]\n');
+    writeFileSync(join(t.dir, "route.json"), JSON.stringify({ mode: "stations", stations: [{ pos: [0, 2, 0] }] }));
+    const args = () => readFileSync(log, "utf8").split("\n").filter(Boolean);
+    const user = (list) => list.slice(list.indexOf("--") + 1);
+
+    await toolByName.get("optimizer_bench").handler({ project: t.dir, label: "mobile", godot, headless: true, route: "route.json", renderer: "mobile" });
+    let a = args();
+    assert.deepEqual(a.slice(a.indexOf("--rendering-method"), a.indexOf("--rendering-method") + 2), ["--rendering-method", "mobile"]);
+    assert.ok(a.indexOf("--rendering-method") < a.indexOf("--"), "the engine's option comes before --");
+    assert.ok(user(a).includes("--go-renderer=mobile"), "and the probe's copy after it");
+    await toolByName.get("optimizer_bench").handler({ project: t.dir, label: "plain", godot, headless: true, route: "route.json" });
+    a = args();
+    assert.ok(!a.includes("--rendering-method") && !a.some((x) => x.startsWith("--go-renderer")), "no method forced: none passed");
+
+    await census({ project: t.dir, godot, headless: true, seconds: 0, frames: 1, renderer: "gl_compatibility" });
+    a = args();
+    assert.ok(a.indexOf("--rendering-method") < a.indexOf("--") && a[a.indexOf("--rendering-method") + 1] === "gl_compatibility");
+    assert.ok(user(a).includes("--go-renderer=gl_compatibility"));
   } finally {
     t.cleanup();
     rmSync(bin, { recursive: true, force: true });

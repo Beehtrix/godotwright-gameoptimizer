@@ -99,20 +99,20 @@ export const EXPLAIN = {
   precision: {
     title: "Large worlds and float precision",
     findings: ["world/far-from-origin"],
-    text: "Positions are 32-bit floats: 8 km from the origin the smallest step is about a millimetre and shadows, physics and animation start to jitter; at 50 km it is centimetres. Either build Godot with double precision (also the export templates and every GDExtension), or shift the origin: keep the player near 0,0,0 by moving the world root. GOStreamer measures in its own local space, so chunks follow when the streamer's parent is moved.",
-    check: "Look for jitter at the far corners of the map; Jolt also limits the world boundary shape size.",
+    text: "Positions are 32-bit floats: 8 km from the origin the smallest step is about a millimetre and shadows, physics and animation start to jitter; at 50 km it is centimetres. Either build Godot with double precision (also the export templates and every GDExtension), or shift the origin: keep the player near 0,0,0 by moving the world back. The origin fix (optimizer_fix origin, after install) adds a GOOrigin node, the runtime kit's floating origin, as the last child of the world scene's root; a world built from code adds GOOrigin.new() under its root itself. When the camera gets farther than the threshold (default 2000 m) from the origin, GOOrigin moves the root's Node3D children back by whole cells in one physics frame: rigid bodies keep their velocity, kinematic bodies do not get the jump, GOStreamer nodes are told instead of moved, so they keep what they loaded and their own coordinates. Positions the game keeps itself (waypoints, saves, network state) must follow GOOrigin.origin_shifted(offset), or be kept as world positions with world_position() and local_position(). With a GOOrigin in the scene (or a game script that adds one) the audit no longer reports world/far-from-origin.",
+    check: "optimizer_bench with mode fly before and after the origin fix, and look for jitter at the far corners of the map; Jolt also limits the world boundary shape size.",
   },
   physics: {
     title: "Physics at scale",
     findings: ["world/many-trimesh-colliders", "settings/high-physics-tick", "script/trimesh-in-loop"],
     text: "Every body in the tree is in the physics space, awake or not. Concave (trimesh) shapes are the slowest and only valid on static bodies. Jolt is several times faster than Godot Physics with many bodies; physics on a separate thread takes the step off the main thread. Streaming removes the bodies of far chunks. A high tick rate multiplies all of it and all _physics_process code.",
-    check: "optimizer_bench reports physics_ms and physics_active_objects.",
+    check: "optimizer_bench splits every frame: read timing.physics_ms (every _physics_process and the physics step), the median at each station in stations[].timing (the bench result and report.stations[].timing in its report file) and over the run in timing, and monitors.physics_active_objects. Not the report's top-level physics_ms: it is the slowest frame of the last second, not a part of each frame.",
   },
   scripts: {
     title: "Per-frame script cost and hitches",
     findings: ["script/"],
     text: "GDScript calls every _process and _physics_process of every node, each frame, visible or not. Node lookups by path or group inside them walk the tree each time. load(), instantiate() and add_child() run on the main thread: in a loop they are one long frame. Fixes: cache nodes in @onready variables; stop processing far objects; move repeated work into one manager; load with ResourceLoader.load_threaded_request; attach through GOSpawnQueue, which spends a fixed time per frame; build meshes on WorkerThreadPool and assign them with call_deferred.",
-    check: "optimizer_bench headless shows process_ms and physics_ms without the GPU in the way.",
+    check: "optimizer_bench splits every frame: read timing.script_ms (every _process, timers, tweens) and timing.physics_ms (every _physics_process and the physics step), the medians at each station in stations[].timing (the bench result and report.stations[].timing in its report file) and over the run in timing; the bound says when scripts limit the frame. Not the report's top-level process_ms: it is the slowest frame of the last second and includes rendering.",
   },
 };
 
