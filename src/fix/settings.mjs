@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import { parseSections, writeSections, makeSection } from "../godot/tscn.mjs";
 import { writeVariant } from "../godot/variant.mjs";
 import { recommendedSettings } from "../analyze/settings.mjs";
-import { textureInventory } from "../analyze/textures.mjs";
+import { textureInventory, importedSize } from "../analyze/textures.mjs";
+import { vramBytes } from "../godot/image.mjs";
 import { readModel } from "../godot/glb.mjs";
 
 /** Sets project settings in the text of project.godot. `values` maps full paths to JS values or raw strings ({raw}). */
@@ -106,12 +107,15 @@ export function fixTextures(project, tx, { sizeLimit = 0 } = {}) {
       params["detect_3d/compress_to"] = 0;
     }
     if (!t.mipmaps && t.width >= 64) params["mipmaps/generate"] = true;
-    if (sizeLimit > 0 && Math.max(t.width, t.height) > sizeLimit) params["process/size_limit"] = sizeLimit;
+    // A cap only ever lowers the imported size: a texture already capped at or below it keeps its own cap.
+    if (sizeLimit > 0 && Math.max(t.width, t.height) > sizeLimit && !(t.sizeLimit > 0 && t.sizeLimit <= sizeLimit)) params["process/size_limit"] = sizeLimit;
     if (Object.keys(params).length === 0) continue;
     if (setImportParams(project, tx, t.path, params)) {
       done.push({ file: t.path, size: `${t.width}x${t.height}`, set: params });
       before += t.vram;
-      after += t.vramIfFixed ?? t.vram;
+      const compressed = t.compressed || "compress/mode" in params;
+      const size = importedSize(t.width, t.height, params["process/size_limit"] ?? (t.sizeLimit || 32768));
+      after += vramBytes({ ...size, alpha: t.alpha, channels: t.channels }, { compressed, mipmaps: t.mipmaps || "mipmaps/generate" in params, hdr: t.hdr, highQuality: t.highQuality, keepFormat: t.keepFormat && !compressed });
     }
   }
   const settings = {};

@@ -1,6 +1,6 @@
 // glTF 2.0 reader (.glb and .gltf): what a model costs to draw, without loading it in Godot.
-import { readFileSync, openSync, readSync, closeSync, existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, openSync, readSync, closeSync, existsSync, statSync } from "node:fs";
+import { dirname, join, posix } from "node:path";
 import { imageInfoFromBuffer, imageInfo } from "./image.mjs";
 import { xformAabb, unionAabb, mulTransform, IDENTITY } from "./variant.mjs";
 
@@ -48,22 +48,76 @@ function nodeMatrix(n) {
   ];
 }
 
-const cache = new Map();
+/**
+ * The path of a glTF image `uri` as Godot resolves it (GLTFDocument::_parse_images): uri_file_decode, joined to the
+ * model's folder, simplified. Null for an embedded (data:) image, an absolute URI or a path that leaves the root.
+ * `dir` is the model's folder, "" for the root.
+ */
+export function imageUriPath(dir, uri) {
+  const rel = imageUriFile(uri);
+  if (rel === null) return null;
+  const p = posix.normalize((dir ? `${dir}/` : "") + rel);
+  return p === "." || p === ".." || p.startsWith("../") ? null : p;
+}
 
-/** Summary of a glTF model: meshes, instances with boxes in model space, triangles, surfaces, materials, images. */
+/** A glTF image `uri` decoded as Godot does, relative to the model's folder; null for data:, any scheme, or "/...". */
+function imageUriFile(uri) {
+  if (typeof uri !== "string" || uri === "" || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(uri) || uri.startsWith("/")) return null;
+  return uriFileDecode(uri).replace(/\\/g, "/");
+}
+
+/**
+ * String::uri_file_decode: %XX with digits or upper-case hex becomes that byte; a % without two such characters
+ * after it is kept, a % with one is dropped; "+" stays. It never fails, unlike decodeURIComponent.
+ */
+function uriFileDecode(s) {
+  const src = Buffer.from(s, "utf8");
+  const out = [];
+  const hex = (c) => (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46);
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] === 0x25 && i + 2 < src.length) {
+      if (hex(src[i + 1])) {
+        if (hex(src[i + 2])) {
+          out.push(parseInt(String.fromCharCode(src[i + 1], src[i + 2]), 16));
+          i += 2;
+        }
+      } else out.push(src[i]);
+    } else out.push(src[i]);
+  }
+  return Buffer.from(out).toString("utf8");
+}
+
+const cache = new Map(); // path → {stamps, out}
+
+/** What a cached read depends on: size and change times of the file; null when it cannot be read. */
+function stamp(path) {
+  try {
+    const s = statSync(path);
+    return `${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Summary of a glTF model: meshes, instances with boxes in model space, triangles, surfaces, materials, images. A
+ * result is reused while the model and the image files it read are unchanged (a long-running MCP server sees edits).
+ */
 export function readModel(path) {
-  if (cache.has(path)) return cache.get(path);
+  const hit = cache.get(path);
+  if (hit && hit.stamps.every(([f, st]) => stamp(f) === st)) return hit.out;
+  const deps = [path];
   let out = null;
   try {
-    out = readModelUncached(path);
+    out = readModelUncached(path, deps);
   } catch (e) {
     out = { error: String(e.message ?? e), instances: [], meshes: [], triangles: 0, surfaces: 0, materials: 0, images: [], aabb: null };
   }
-  cache.set(path, out);
+  cache.set(path, { stamps: deps.map((f) => [f, stamp(f)]), out });
   return out;
 }
 
-function readModelUncached(path) {
+function readModelUncached(path, deps = []) {
   let doc;
   let readBin = null;
   if (/\.glb$/i.test(path)) {
@@ -114,13 +168,16 @@ function readModelUncached(path) {
         info = imageInfoFromBuffer(readBin(bv.byteOffset ?? 0, Math.min(bv.byteLength, 1 << 16)));
         if (info) info.bytes = bv.byteLength;
       } else if (im.uri && !im.uri.startsWith("data:")) {
-        const f = join(dirname(path), decodeURIComponent(im.uri));
-        if (existsSync(f)) info = imageInfo(f);
+        const rel = imageUriFile(im.uri);
+        const f = rel ? join(dirname(path), rel) : null;
+        if (f) deps.push(f);
+        if (f && existsSync(f)) info = imageInfo(f);
       }
     } catch {
       /* unreadable image: leave it out */
     }
-    return { index, name: im.name ?? im.uri ?? `image_${index}`, embedded: im.bufferView !== undefined, ...(info ?? {}) };
+    // `name` is free text (Blender writes the file stem); `uri` is where the file is.
+    return { index, name: im.name ?? im.uri ?? `image_${index}`, uri: typeof im.uri === "string" ? im.uri : null, embedded: im.bufferView !== undefined, ...(info ?? {}) };
   });
   let aabb = null;
   for (const it of instances) aabb = unionAabb(aabb, it.aabb);
