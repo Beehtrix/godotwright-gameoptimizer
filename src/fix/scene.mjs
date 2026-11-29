@@ -1,7 +1,7 @@
 // Fixes that rewrite scenes: light distance fade, visibility ranges, shadow casters and instancing.
 import { ResourceFile, makeSection } from "../godot/tscn.mjs";
 import { num, aabbRadius, toTransform, writeTransform } from "../godot/variant.mjs";
-import { distanceForPixels, instancingGroups } from "../analyze/world.mjs";
+import { distanceForPixels, instancingGroups, paraboloidCandidate, rangeSections, MIN_RANGE, TINY_SHADOW_RADIUS } from "../analyze/world.mjs";
 import { World } from "../world.mjs";
 import { autoCellSize, validateCellSize } from "../costmap.mjs";
 
@@ -64,7 +64,7 @@ export function fixLights(project, tx, { scene, paraboloid = false, fadeFactor =
       edits.touch(o.scene);
       faded++;
     }
-    if (paraboloid && o.type === "OmniLight3D" && o.shadow && o.shadowMode === 1 && o.range <= 25) {
+    if (paraboloid && paraboloidCandidate(o)) {
       s.set("omni_shadow_mode", "0");
       edits.touch(o.scene);
       modes++;
@@ -74,21 +74,14 @@ export function fixLights(project, tx, { scene, paraboloid = false, fadeFactor =
   return { lights_faded: faded, omni_dual_paraboloid: modes };
 }
 
-export function fixRanges(project, tx, { scene, pixels = 6, shadows = true, maxRange, fade = false, minRange = 30 } = {}) {
+export function fixRanges(project, tx, { scene, pixels = 6, shadows = true, maxRange, fade = false, minRange = MIN_RANGE } = {}) {
   const { flat } = flatOf(project, scene);
   const edits = new SceneEdits(project, tx);
   const cams = flat.objects.filter((o) => o.kind === "camera");
   const far = maxRange ?? (cams.length ? Math.max(...cams.map((c) => c.far)) : 4000) * 0.9;
-  // One node section can be many objects (a scene placed many times): size the range for the largest of them.
-  const radius = new Map();
-  for (const o of flat.objects) {
-    if (o.kind !== "mesh" || !o.aabb || o.modelPath || o.skinned) continue;
-    const key = `${o.scene}|${o.local}`;
-    const r = aabbRadius(o.aabb);
-    const e = radius.get(key);
-    if (!e) radius.set(key, { o, r, hasRange: o.visEnd > 0 });
-    else if (r > e.r) e.r = r;
-  }
+  // One node section can be many objects (a scene placed many times): size the range for the largest of them. The
+  // rules count with the same sections (src/analyze/world.mjs), so what they report is what this changes.
+  const radius = rangeSections(flat);
   let ranged = 0;
   let unshadowed = 0;
   const sample = [];
@@ -107,7 +100,7 @@ export function fixRanges(project, tx, { scene, pixels = 6, shadows = true, maxR
         if (sample.length < 8) sample.push({ node: o.path, radius_m: Math.round(r * 100) / 100, range_m: d });
       }
     }
-    if (shadows && o.castShadow && r < 0.35) {
+    if (shadows && o.castShadow && r < TINY_SHADOW_RADIUS) {
       s.set("cast_shadow", "0");
       edits.touch(o.scene);
       unshadowed++;

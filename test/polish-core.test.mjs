@@ -274,7 +274,8 @@ test("settings/recommended: worded for a 2D game on its target, or a 3D game, an
     assert.equal(detail(two, { is3d: false, target: "desktop" }), undefined, "a 2D game on desktop gets no 3D settings");
     const desktop3d = detail(three, { is3d: true, target: "desktop" });
     assert.match(desktop3d, /^Safe engine settings for a 3D game\./);
-    assert.match(desktop3d, /anisotropic_filtering_level and use_debanding change how the game looks; the others do not\./);
+    // No material here uses anisotropic filtering, so only debanding is recommended as a visible change.
+    assert.match(desktop3d, /use_debanding changes how the game looks; the others do not\./);
     assert.match(detail(three, { is3d: true, openWorld: true, target: "web" }), /^Safe engine settings for a 3D game with an open world on the web\./);
     assert.equal(detail(settled, { is3d: true, target: "desktop" }), undefined, "quiet when the settings are set");
     // Through the audit: the 2D project with a mobile target.

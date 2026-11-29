@@ -9,6 +9,54 @@ export function distanceForPixels(radius, pixels = 6, fovDeg = 75, screenHeight 
   return (2 * radius * k) / pixels;
 }
 
+// What the fixes act on. The rules count with the same predicates, so running the step a finding points at settles it.
+
+/** Shadow casters with a smaller radius (metres) stop casting in the ranges fix; world/tiny-shadow-casters counts them. */
+export const TINY_SHADOW_RADIUS = 0.35;
+/** The shortest visibility range the ranges fix writes (metres). */
+export const MIN_RANGE = 30;
+/** Omni lights up to this range move from cube to dual paraboloid shadows in the lights fix (`paraboloid`). */
+export const PARABOLOID_MAX_RANGE = 25;
+
+/** A mesh the ranges fix can edit: a node of its own in a scene file, not a mesh inside a placed model, not skinned. */
+export const rangeable = (o) => o.kind === "mesh" && !!o.aabb && !o.modelPath && !o.skinned;
+
+/** A shadowed omni light with cube shadows (OmniLight3D.SHADOW_CUBE = 1) that the lights fix switches to dual paraboloid. */
+export const paraboloidCandidate = (l) => l.kind === "light" && l.type === "OmniLight3D" && !!l.shadow && l.shadowMode === 1 && l.range <= PARABOLOID_MAX_RANGE;
+
+const sectionKey = (o) => `${o.scene}|${o.local}`;
+
+/**
+ * The node sections the ranges fix edits, by scene file and node path. One section can be many objects (a scene
+ * placed many times): it gets the largest radius of its objects, and its first object decides whether it already has
+ * a range and casts shadows. Each entry: {o, r, hasRange}.
+ */
+export function rangeSections(flat) {
+  const out = new Map();
+  for (const o of flat.objects) {
+    if (!rangeable(o)) continue;
+    const key = sectionKey(o);
+    const r = aabbRadius(o.aabb);
+    const e = out.get(key);
+    if (!e) out.set(key, { o, r, hasRange: o.visEnd > 0 });
+    else if (r > e.r) e.r = r;
+  }
+  return out;
+}
+
+/** GOWorldPolicy is registered and on: it ranges and unshadows every mesh as it enters the tree, inside models too. */
+export function worldPolicyOn(project) {
+  const autoload = project?.setting?.("autoload/GOWorldPolicy");
+  if (typeof autoload !== "string" || !/go_world_policy\.gd$/.test(autoload) || !project.exists("addons/gameoptimizer/go_world_policy.gd")) return false;
+  try {
+    // The policy reads this file with JSON.parse_string and keeps its defaults (enabled) when it is not a Dictionary.
+    const p = JSON.parse(project.text("addons/gameoptimizer/world_policy.json") ?? "null");
+    return !(p && typeof p === "object" && p.enabled === false);
+  } catch {
+    return true;
+  }
+}
+
 /** Groups of identical meshes drawn as separate nodes that could be one MultiMesh per cell. */
 export function instancingGroups(flat, { minCount = 12 } = {}) {
   const groups = new Map();
@@ -80,51 +128,91 @@ export function analyzeWorld(flat, summary, map, project) {
   }
 
   // ---- visibility ranges ----------------------------------------------------------------------------------
+  // The ranges fix edits node sections; meshes inside placed models and skinned meshes have none it can edit, so
+  // they are counted apart and pointed at GOWorldPolicy, which ranges them as they enter the tree.
+  const sections = rangeSections(flat);
+  const sectionOf = (o) => (rangeable(o) ? sections.get(sectionKey(o)) : undefined);
+  const policy = worldPolicyOn(project);
+  // What the ranges fix cannot edit, in words: meshes inside placed models, skinned meshes, or both.
+  const kinds = (models, skinned) => (models && skinned ? "meshes inside placed models and skinned meshes" : models ? "meshes inside placed models" : "skinned meshes");
+  // Said in the finding that points at the ranges fix when what it cannot edit is a finding of its own after it.
+  const inModels = (n, min) => (n >= min && !policy ? ` Another ${fmt(n)} are meshes inside placed models or skinned meshes, which have no node of their own for this fix to edit: once it has run, the audit points at the policy fix (GOWorldPolicy) for those.` : "");
+  const where = (o) => (o.modelPath ? { model: o.modelPath } : { skinned: true });
   if (meshes.length >= 50 && extent > 200) {
-    let small = 0;
-    let smallTris = 0;
-    const examples = [];
+    const tally = () => ({ n: 0, tris: 0, models: 0, examples: [] });
+    const own = tally();
+    const other = tally();
+    const limit = Math.min(far, extent) * 0.6;
     for (const o of meshes) {
-      if (o.visEnd > 0 || !o.aabb) continue;
-      const r = aabbRadius(o.aabb);
+      if (!o.aabb) continue;
+      const sec = sectionOf(o);
+      if (sec ? sec.hasRange : o.visEnd > 0) continue;
+      const r = sec ? sec.r : aabbRadius(o.aabb);
       if (r <= 0) continue;
       const d = distanceForPixels(r, 6);
-      if (d < Math.min(far, extent) * 0.6) {
-        small++;
-        smallTris += o.triangles ?? 0;
-        if (examples.length < 5) examples.push({ node: o.path, radius_m: Math.round(r * 100) / 100, invisible_beyond_m: Math.round(d) });
-      }
+      if (d >= limit) continue;
+      if (sec && Math.max(MIN_RANGE, Math.round(d)) >= far * 0.9) continue; // the fix leaves ranges past 90% of the far plane
+      const t = sec ? own : other;
+      t.n++;
+      t.tris += o.triangles ?? 0;
+      if (o.modelPath) t.models++;
+      if (t.examples.length < 5) t.examples.push({ node: o.path, radius_m: Math.round(r * 100) / 100, invisible_beyond_m: Math.round(d), ...(sec ? {} : where(o)) });
     }
-    if (small >= 30) {
+    const base = { id: "world/no-visibility-range", category: "culling", risk: "visual-safe" };
+    if (own.n >= 30) {
       add({
-        id: "world/no-visibility-range",
-        severity: small >= 500 ? "high" : "medium",
-        category: "culling",
-        title: `${fmt(small)} small objects are drawn at any distance`,
-        detail: `They have no visibility range, so they are culled only by the camera's far plane (${far} m) although they are smaller than 6 pixels long before that. A range sized from each object's own box removes them from the frame with a short fade, with no visible change.`,
-        evidence: examples,
-        metric: { objects: small, triangles: smallTris },
+        ...base,
+        severity: own.n >= 500 ? "high" : "medium",
+        title: `${fmt(own.n)} small objects are drawn at any distance`,
+        detail: `They have no visibility range, so they are culled only by the camera's far plane (${far} m) although they are smaller than 6 pixels long before that. A range sized from each object's own box removes them from the frame with a short fade, with no visible change.${inModels(other.n, 30)}`,
+        evidence: own.examples,
+        metric: { objects: own.n, triangles: own.tris, ...(other.n && !policy ? { in_models: other.n } : {}) },
         fix: { fix: "ranges", scene },
-        gain: `up to ${fmt(small)} culled instances and ${fmt(smallTris)} triangles less in wide views`,
-        risk: "visual-safe",
+        gain: `up to ${fmt(own.n)} culled instances and ${fmt(own.tris)} triangles less in wide views`,
+      });
+    } else if (other.n >= 30 && !policy) {
+      add({
+        ...base,
+        severity: other.n >= 500 ? "high" : "medium",
+        title: `${fmt(other.n)} small ${kinds(other.models, other.n - other.models)} are drawn at any distance`,
+        detail: `They have no visibility range, so they are culled only by the camera's far plane (${far} m) although they are smaller than 6 pixels long before that. The ranges fix edits node sections, and these have none it can edit: a mesh inside a placed model (an imported .glb or .gltf) has no node in the scene file, and the fix leaves skinned meshes alone. The policy fix registers GOWorldPolicy, which gives every mesh a range sized from its own box as it enters the tree.`,
+        evidence: other.examples,
+        metric: { objects: other.n, triangles: other.tris },
+        fix: { fix: "policy" },
+        gain: `up to ${fmt(other.n)} culled instances and ${fmt(other.tris)} triangles less in wide views`,
       });
     }
   }
 
   // ---- shadows ----------------------------------------------------------------------------------------------
-  const tinyCasters = meshes.filter((o) => o.castShadow && o.aabb && aabbRadius(o.aabb) < 0.35 && aabbRadius(o.aabb) > 0);
-  if (tinyCasters.length >= 100) {
+  const tinyOwn = [];
+  const tinyOther = [];
+  for (const o of meshes) {
+    if (!o.castShadow || !o.aabb) continue;
+    const sec = sectionOf(o);
+    if (sec && !sec.o.castShadow) continue;
+    const r = sec ? sec.r : aabbRadius(o.aabb);
+    if (r > 0 && r < TINY_SHADOW_RADIUS) (sec ? tinyOwn : tinyOther).push(o);
+  }
+  const tinyBase = { id: "world/tiny-shadow-casters", severity: "medium", category: "shadows", gain: "fewer shadow draws (up to 4 per object with a 4-split sun)", risk: "visual-safe" };
+  const tinyWhy = "Each one is drawn again in every shadow cascade and every shadowed light that reaches it. Their shadows are a few texels wide and flicker; turning them off costs nothing visible.";
+  if (tinyOwn.length >= 100) {
     add({
-      id: "world/tiny-shadow-casters",
-      severity: "medium",
-      category: "shadows",
-      title: `${fmt(tinyCasters.length)} objects smaller than 70 cm cast shadows`,
-      detail: "Each one is drawn again in every shadow cascade and every shadowed light that reaches it. Their shadows are a few texels wide and flicker; turning them off costs nothing visible.",
-      evidence: tinyCasters.slice(0, 5).map((o) => ({ node: o.path })),
-      metric: { objects: tinyCasters.length },
+      ...tinyBase,
+      title: `${fmt(tinyOwn.length)} objects smaller than 70 cm cast shadows`,
+      detail: tinyWhy + inModels(tinyOther.length, 100),
+      evidence: tinyOwn.slice(0, 5).map((o) => ({ node: o.path })),
+      metric: { objects: tinyOwn.length, ...(tinyOther.length && !policy ? { in_models: tinyOther.length } : {}) },
       fix: { fix: "ranges", scene, shadows: true },
-      gain: "fewer shadow draws (up to 4 per object with a 4-split sun)",
-      risk: "visual-safe",
+    });
+  } else if (tinyOther.length >= 100 && !policy) {
+    add({
+      ...tinyBase,
+      title: `${fmt(tinyOther.length)} ${kinds(tinyOther.some((o) => o.modelPath), tinyOther.some((o) => !o.modelPath))} smaller than 70 cm cast shadows`,
+      detail: `${tinyWhy} The ranges fix edits node sections, and these have none it can edit (a mesh inside a placed model, an imported .glb or .gltf, has no node in the scene file, and the fix leaves skinned meshes alone): the policy fix registers GOWorldPolicy, which turns their shadows off as they enter the tree.`,
+      evidence: tinyOther.slice(0, 5).map((o) => ({ node: o.path, ...where(o) })),
+      metric: { objects: tinyOther.length },
+      fix: { fix: "policy" },
     });
   }
   const lights = flat.objects.filter((o) => o.kind === "light");
@@ -145,16 +233,25 @@ export function analyzeWorld(flat, summary, map, project) {
       risk: "visual-safe",
     });
   }
+  // The lights fix switches only small lights (up to PARABOLOID_MAX_RANGE): dual paraboloid is lower quality, which
+  // matters most on large ones. The finding points at it when that brings the cube shadows under the threshold (or
+  // switches 12 or more); what stays after it is reported without a fix.
   const omniCube = shadowed.filter((l) => l.type === "OmniLight3D" && l.shadowMode === 1);
+  const switchable = omniCube.filter(paraboloidCandidate);
+  const large = omniCube.length - switchable.length;
   if (omniCube.length >= 12) {
+    const fixable = switchable.length > 0 && (switchable.length >= 12 || large < 12);
     add({
       id: "world/many-cube-shadow-omnis",
       severity: "medium",
       category: "shadows",
       title: `${omniCube.length} omni lights use cube shadows`,
-      detail: "A cube shadow renders the scene six times per light. Dual paraboloid renders it twice; use it for small and distant lights, or bake static lights.",
-      evidence: omniCube.slice(0, 5).map((l) => ({ node: l.path })),
-      fix: { fix: "lights", scene, paraboloid: true },
+      detail: fixable
+        ? `A cube shadow renders the scene six times per light. Dual paraboloid renders it twice, at a lower quality: the lights fix switches the ${switchable.length} that reach ${PARABOLOID_MAX_RANGE} m or less, where that matters least.${large ? ` The other ${large} reach further and keep cube shadows.` : ""}`
+        : `A cube shadow renders the scene six times per light, dual paraboloid twice at a lower quality. ${large} of these reach more than ${PARABOLOID_MAX_RANGE} m, where that lower quality can show, so the lights fix leaves them alone. Keep shadows on the lights that need them, and set omni_shadow_mode to dual paraboloid by hand on the ones where it looks fine.`,
+      evidence: (fixable ? switchable : omniCube).slice(0, 5).map((l) => ({ node: l.path, range_m: l.range })),
+      metric: { lights: omniCube.length, switchable: switchable.length },
+      fix: fixable ? { fix: "lights", scene, paraboloid: true } : null,
       risk: "visual",
     });
   }
@@ -167,7 +264,8 @@ export function analyzeWorld(flat, summary, map, project) {
   }
 
   // ---- geometry -----------------------------------------------------------------------------------------------
-  const heavy = meshes.filter((o) => (o.triangles ?? 0) >= 100_000);
+  // A mesh with LODs is drawn at the level its size on screen allows, which is what this finding asks for.
+  const heavy = meshes.filter((o) => (o.triangles ?? 0) >= 100_000 && o.hasLods !== true);
   if (heavy.length) {
     add({ id: "world/heavy-meshes", severity: "medium", category: "geometry", title: `${heavy.length} mesh instances have 100k triangles or more`, detail: "Make sure these have LODs (import with generate_lods, or split them so parts can be culled).", evidence: heavy.slice(0, 5).map((o) => ({ node: o.path, triangles: o.triangles })), fix: null, risk: "none" });
   }
@@ -178,7 +276,9 @@ export function analyzeWorld(flat, summary, map, project) {
   const occluders = flat.objects.filter((o) => o.kind === "occluder").length;
   const bigMeshes = meshes.filter((o) => o.aabb && aabbRadius(o.aabb) > 6).length;
   if (occluders === 0 && bigMeshes >= 40 && meshes.length >= 400) {
-    add({ id: "world/no-occluders", severity: "medium", category: "culling", title: "No occluders in a scene with many large objects", detail: `${bigMeshes} objects are larger than 12 m but nothing can hide what is behind them: Godot only culls against the view frustum unless occluders are baked. Add an OccluderInstance3D and bake it (terrain and buildings as occluders), and turn on rendering/occlusion_culling/use_occlusion_culling.`, fix: { fix: "settings" }, risk: "none" });
+    // Baking occluders is editor work: no fix adds them. The setting is the settings fix's (settings/recommended).
+    const on = project?.setting?.("rendering/occlusion_culling/use_occlusion_culling") === true;
+    add({ id: "world/no-occluders", severity: "medium", category: "culling", title: "No occluders in a scene with many large objects", detail: `${bigMeshes} objects are larger than 12 m but nothing can hide what is behind them: Godot only culls against the view frustum unless occluders are baked. Add an OccluderInstance3D and bake it in the editor (terrain and buildings as occluders)${on ? "." : ", and turn on rendering/occlusion_culling/use_occlusion_culling."}`, fix: null, risk: "none" });
   }
   const particles = flat.objects.filter((o) => o.kind === "particles");
   const bigParticles = particles.filter((p) => p.amount >= 2000);
@@ -216,7 +316,8 @@ export function analyzeWorld(flat, summary, map, project) {
     add({ id: "world/far-plane-without-fog", severity: "low", category: "culling", title: `Camera far plane at ${far} m and no fog`, detail: "Everything within the far plane is drawn. Distance fog lets you pull the far plane and the visibility ranges in without a visible edge.", fix: null, risk: "visual" });
   }
   const env = flat.objects.find((o) => o.kind === "environment");
-  if (env?.sdfgi && extent > 300) add({ id: "world/sdfgi-open-world", severity: "low", category: "gi", title: "SDFGI is on", detail: "SDFGI is the costliest effect of the Forward+ renderer (several ms on a mid-range GPU). Keep it for the high tiers: the quality tiers of GOQuality switch it per tier, with use_half_resolution on the middle ones.", fix: { fix: "install" }, risk: "none" });
+  // With the runtime kit installed GOQuality switches SDFGI per tier, which is what this finding asks for.
+  if (env?.sdfgi && extent > 300 && !project?.exists?.("addons/gameoptimizer/go_quality.gd")) add({ id: "world/sdfgi-open-world", severity: "low", category: "gi", title: "SDFGI is on", detail: "SDFGI is the costliest effect of the Forward+ renderer (several ms on a mid-range GPU). Keep it for the high tiers: the quality tiers of GOQuality switch it per tier, with use_half_resolution on the middle ones.", fix: { fix: "install" }, risk: "none" });
   const probes = flat.objects.filter((o) => o.kind === "probe" && o.updateAlways);
   if (probes.length) add({ id: "world/probes-update-always", severity: "medium", category: "gi", title: `${probes.length} reflection probes update every frame`, detail: "A probe in 'Always' mode renders the scene six more times. Use 'Once' unless the surroundings change.", evidence: probes.slice(0, 5).map((p) => ({ node: p.path })), fix: null, risk: "visual" });
   return out;

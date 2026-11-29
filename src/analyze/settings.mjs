@@ -1,5 +1,42 @@
 // Project settings rules. Every path and default here was checked against the Godot 4.7 class reference.
+import { parseSections } from "../godot/tscn.mjs";
 import { targetSettings, targetRenderer } from "./targets.mjs";
+import { physicsCallsOutsidePhysics } from "./scripts.mjs";
+
+// texture_filter values that ask for anisotropic filtering. BaseMaterial3D.TextureFilter (StandardMaterial3D,
+// ORMMaterial3D, SpriteBase3D, Label3D): 4 and 5. CanvasItem.TextureFilter (CanvasItem, CanvasTexture) and
+// VisualShaderNodeTextureParameter.TextureFilter: 5 and 6. Decal and light projector filters: 4 and 5.
+const ANISO_3D = new Set(["StandardMaterial3D", "ORMMaterial3D", "Sprite3D", "AnimatedSprite3D", "Label3D"]);
+const ANISO_HINT = /\bfilter_(?:nearest|linear)_mipmap_anisotropic\b/;
+
+/**
+ * The first place the project asks for anisotropic filtering, or null. Only there does
+ * rendering/textures/default_filters/anisotropic_filtering_level change anything: materials, sprites, shaders and
+ * the decal and projector filters default to mipmaps without it (BaseMaterial3D.texture_filter = 3, a spatial
+ * shader's default sampler is FILTER_LINEAR_MIPMAP, and the glTF and FBX importers never set an anisotropic filter).
+ */
+export function anisotropicUse(project) {
+  for (const key of ["rendering/textures/decals/filter", "rendering/textures/light_projectors/filter"]) {
+    const v = project.setting(key);
+    if (v === 4 || v === 5) return { setting: key, value: v };
+  }
+  for (const f of project.ext(".gdshader", ".gdshaderinc")) if (ANISO_HINT.test(project.text(f) ?? "")) return { file: f };
+  for (const f of project.ext(".tres", ".tscn")) {
+    const text = project.text(f);
+    if (!text || !/texture_filter|_mipmap_anisotropic/.test(text)) continue;
+    const sections = parseSections(text);
+    const head = sections.find((x) => x.tag === "gd_resource");
+    for (const sec of sections) {
+      const type = sec.tag === "resource" ? head?.attrs.type : sec.attrs.type;
+      if (!type) continue; // a node of an instanced scene: its class is not in this file
+      if (type === "Shader" && ANISO_HINT.test(sec.rawOf("code") ?? "")) return { file: f, resource: type };
+      const v = sec.get("texture_filter");
+      if (typeof v !== "number" || !(ANISO_3D.has(type) ? v === 4 || v === 5 : v === 5 || v === 6)) continue;
+      return { file: f, ...(sec.tag === "node" ? { node: String(sec.attrs.name) } : { resource: type }), texture_filter: v };
+    }
+  }
+  return null;
+}
 
 /** Settings the `settings` fix writes: safe for any 3D project, no visible change unless noted. ctx.target adds the target's own. */
 export function recommendedSettings(project, ctx = {}) {
@@ -21,9 +58,12 @@ export function recommendedSettings(project, ctx = {}) {
   // The stock web templates are built without occlusion culling (no raycast module).
   want("rendering/occlusion_culling/use_occlusion_culling", true, "Occluders do nothing while this is off. It costs nothing without occluders, and lets baked ones hide what is behind buildings and terrain.", { when: cur("rendering/occlusion_culling/use_occlusion_culling") !== true && target !== "web" });
   want("rendering/textures/vram_compression/import_s3tc_bptc", true, "Needed for VRAM-compressed textures on desktop.", { when: cur("rendering/textures/vram_compression/import_s3tc_bptc") !== true && ctx.exportsDesktop !== false });
-  want("rendering/textures/default_filters/anisotropic_filtering_level", 4, "16x anisotropic filtering: roads and ground stay sharp at grazing angles. Nearly free on desktop GPUs.", { when: (cur("rendering/textures/default_filters/anisotropic_filtering_level") ?? 2) < 3 && target !== "mobile", visual: true });
+  // The level only applies where a material, sprite, shader or the decal and projector filters ask for anisotropic.
+  const aniso = (cur("rendering/textures/default_filters/anisotropic_filtering_level") ?? 2) < 3 && target !== "mobile" ? anisotropicUse(project) : null;
+  want("rendering/textures/default_filters/anisotropic_filtering_level", 4, `16x anisotropic filtering for the textures that use it (${aniso?.file ?? aniso?.setting}): they stay sharp at grazing angles. Nearly free on desktop GPUs.`, { when: !!aniso, visual: true });
   want("rendering/anti_aliasing/quality/use_debanding", true, "Removes the banding in skies and fog gradients for almost nothing.", { when: rd && cur("rendering/anti_aliasing/quality/use_debanding") !== true, visual: true });
-  want("physics/3d/run_on_separate_thread", true, "Physics steps on its own thread, off the main thread's frame time.", { when: cur("physics/3d/run_on_separate_thread") !== true && ctx.manyBodies });
+  // Not physics/3d/run_on_separate_thread: Godot's docs say it "restricts API access to only physics process", so it
+  // can break scripts. It is its own finding, with risk gameplay (analyzeSettings).
   want("physics/3d/physics_engine", "Jolt Physics", "Jolt is several times faster than Godot Physics with many bodies and is the default for new projects.", { when: (cur("physics/3d/physics_engine") ?? "DEFAULT") === "DEFAULT" && ctx.manyBodies && versionAtLeast(project, 4, 4) });
   want("rendering/limits/spatial_indexer/threaded_cull_minimum_instances", 500, "Culling goes multithreaded from this many instances; open worlds are always past it.", { when: openWorld && (cur("rendering/limits/spatial_indexer/threaded_cull_minimum_instances") ?? 1000) > 500 });
   want("rendering/mesh_lod/lod_change/threshold_pixels", 1.0, "Above 1 pixel the automatic mesh LODs visibly pop; the quality tiers change this per tier at run time instead.", { when: (cur("rendering/mesh_lod/lod_change/threshold_pixels") ?? 1) > 4 });
@@ -61,12 +101,29 @@ export function analyzeSettings(project, ctx = {}) {
       category: "settings",
       title: `${rec.length} project settings hold the game back`,
       detail: recommendedDetail(rec, ctx, is3d),
-      evidence: rec.map((r) => ({ setting: r.path, now: r.current, set: r.value, why: r.why })),
+      evidence: rec.map((r) => ({ setting: r.path, now: r.current, set: r.value, why: r.why, ...(r.visual ? { visual: true } : {}) })),
       fix: { fix: "settings" },
-      risk: "safe",
+      risk: rec.some((r) => r.visual) ? "visual-safe" : "safe",
     });
   }
   if (!is3d) return out;
+  // The physics thread: worth it with many bodies, but only physics process may then use the physics server's state
+  // (GodotPhysicsServer3D and JoltPhysicsServer3D::space_get_direct_state and body_get_direct_state return null with
+  // an error outside the sync window around physics process). Quiet when a script uses it anywhere else.
+  if (ctx.manyBodies && cur("physics/3d/run_on_separate_thread") !== true && physicsCallsOutsidePhysics(project).length === 0) {
+    const jolt = cur("physics/3d/physics_engine") === "Jolt Physics" || rec.some((r) => r.path === "physics/3d/physics_engine");
+    out.push({
+      id: "physics/run-on-separate-thread",
+      severity: "low",
+      category: "physics",
+      title: "3D physics steps on the main thread in a scene with 200 or more bodies",
+      detail: `physics/3d/run_on_separate_thread moves the physics step to its own thread, off the main thread's frame time. Godot's docs: it "restricts API access to only physics process". Outside it (in _process, _input, a timer or a button handler) direct_space_state and body_get_direct_state then return null with an error ("Space state is inaccessible right now", "Body state is inaccessible right now"), so ray and shape queries from there fail. No script of this project makes such calls outside _physics_process. The settings fix leaves it alone because it changes what the game's code may do: set it by hand, play the game and watch the debugger for those errors.${jolt ? " With Jolt Physics, errors and warnings then name nodes as <unknown>." : ""}`,
+      evidence: [{ setting: "physics/3d/run_on_separate_thread", now: cur("physics/3d/run_on_separate_thread") ?? null, set: true }],
+      fix: null,
+      gain: "the physics step leaves the main thread's frame time",
+      risk: "gameplay",
+    });
+  }
   const scale = cur("rendering/scaling_3d/scale") ?? 1;
   const mode = cur("rendering/scaling_3d/mode") ?? 0;
   const msaa = cur("rendering/anti_aliasing/quality/msaa_3d") ?? 0;

@@ -1,9 +1,9 @@
 // GDScript rules: per-frame work, main-thread hitches and code that builds the world one node at a time.
-import { scanScript, hotFunctions, HOT_FUNCS } from "../godot/gdscript.mjs";
+import { scanScript } from "../godot/gdscript.mjs";
 
 const RULES = [
   // Per-frame lookups.
-  { id: "script/lookup-every-frame", scope: "hot", severity: "medium", re: /\b(get_node\(|get_node_or_null\(|find_child\(|find_children\(|get_nodes_in_group\(|get_first_node_in_group\(|find_node\(|get_tree\(\)\.root\.find)|(?<![\w"'])\$[A-Za-z_"%]|(?<![\w"'])%[A-Z]\w+/, title: "Node lookups every frame", detail: "Each lookup walks the scene tree by name. Store the node once in an @onready variable; cache group results and refresh them when the group changes.", category: "scripts" },
+  { id: "script/lookup-every-frame", scope: "hot", severity: "medium", re: /\b(get_node\(|get_node_or_null\(|find_child\(|find_children\(|get_nodes_in_group\(|get_first_node_in_group\(|find_node\(|get_tree\(\)\.root\.find)|(?<![\w"'])\$[A-Za-z_"%]|(?:(?<![\w"')\]]\s*)|(?<=(?<![\w.])(?:return|if|elif|while|and|or|not|in|match|await|else|when)\s+))%[A-Za-z_]\w*/, title: "Node lookups every frame", detail: "Each lookup walks the scene tree by name. Store the node once in an @onready variable; cache group results and refresh them when the group changes.", category: "scripts" },
   { id: "script/load-in-frame", scope: "hot", severity: "high", re: /(?<![\w.])(load|ResourceLoader\.load)\(/, title: "Blocking load() on a per-frame path", detail: "load() reads and parses the file on the main thread: the frame waits. Preload it, or request it with ResourceLoader.load_threaded_request and fetch it when ready (GOSpawnQueue.instantiate_async does both).", category: "hitches" },
   { id: "script/print-every-frame", scope: "hot-direct", severity: "low", re: /(?<![\w.])(print|prints|print_debug|print_rich)\(/, title: "print() every frame", detail: "Printing is slow (it locks and flushes stdout) and floods the log. Guard it or remove it.", category: "scripts", noLoopNeeded: true, skipIfGuarded: true },
   { id: "script/children-copied-every-frame", scope: "hot", severity: "low", re: /\.get_children\(\)|\.duplicate\(|\.get_overlapping_bodies\(\)|\.get_overlapping_areas\(\)/, title: "Arrays allocated every frame", detail: "These calls build a new array each time. In a per-frame function that is steady garbage and cache misses; keep the list and update it on signals.", category: "scripts" },
@@ -27,14 +27,27 @@ const RULES = [
   { id: "script/image-pixel-loop", scope: "nested-loop", severity: "medium", re: /\.(?:get_pixel|set_pixel|get_pixelv|set_pixelv)\(/, maxCalls: 16384, title: "Image pixels read or written one by one in nested loops", detail: "get_pixel and set_pixel are one engine call each, with a Color conversion: a 1024x1024 image is a million calls on the main thread. Work on the bytes instead: get_data() gives a PackedByteArray to read or change in bulk (write it back with set_data or Image.create_from_data), fill_rect and blit_rect do whole areas in one call, and per-pixel work every frame belongs in a shader.", category: "hitches", gameOnly: true },
 ];
 
-const FRAME_CALLBACKS = new Set([...HOT_FUNCS].filter((n) => n !== "_input" && n !== "_unhandled_input"));
 const CALL = /(?<![.\w])([A-Za-z_]\w*)\s*\(/g;
+// Callbacks Godot calls every frame or physics tick while the node processes.
+const FRAME_ROOTS = ["_process", "_physics_process", "_integrate_forces"];
+const PHYSICS_ROOTS = ["_physics_process", "_integrate_forces"];
+// Signals emitted every frame (SceneTree.process_frame, physics_frame; RenderingServer.frame_pre_draw,
+// frame_post_draw): what is connected to them runs as often as _process. physics_frame is emitted inside the
+// physics step, just before _physics_process.
+const FRAME_SIGNAL = /\b(process_frame|physics_frame|frame_pre_draw|frame_post_draw)\s*\.\s*connect\s*\(|\.connect\(\s*&?(["'])(process_frame|physics_frame|frame_pre_draw|frame_post_draw)\2\s*,/g;
+const CALLBACK = /^\s*(?:Callable\(\s*self\s*,\s*&?["'](\w+)["']|(?:self\s*\.\s*)?([A-Za-z_]\w*)\s*(?=[,).]))/;
+// _draw runs when the CanvasItem is asked to redraw (queue_redraw), not every frame by itself.
+const REDRAW_SELF = /(?<![.\w])queue_redraw\s*\(|\bself\s*\.\s*queue_redraw\s*\(/;
 const TEST_FUNC = /^_?(test|debug|bench)/;
 const TEST_SCRIPT = /^\s*extends\s+(?:GutTest|GdUnitTestSuite)\b|^\s*extends\s+["']res:\/\/addons\/(?:gut|gdUnit4)\//m;
 const MAIN_LOOP_SCRIPT = /^\s*extends\s+(?:SceneTree|MainLoop)\b/m; // a command-line tool run with godot -s
 const SPACE_STATE = /\bdirect_space_state\b|\bget_direct_space_state\(|\bget_space_state\(|\bPhysics(?:Ray|Shape|Point)QueryParameters[23]D\b/;
 // An early return under a time or counter test, or one that waits for an event, throttles the rest of the function.
 const THROTTLE = /[<>%]|just_pressed|just_released|dirty|changed|pending|request/;
+// `if not Engine.is_editor_hint(): return`: in the game the function stops here, so the rest runs in the editor only.
+const NOT_EDITOR = /^\s*(?:not\s+|!\s*)Engine\.is_editor_hint\(\)\s*$/;
+// Scopes of code that runs every frame: editor-only code there is not the game's frame.
+const PER_FRAME = new Set(["hot", "hot-direct", "frame", "hot-loop"]);
 const SCOPES = {
   hot: (s) => s.isHot,
   frame: (s) => s.frame,
@@ -78,6 +91,7 @@ function annotate(fn) {
   const out = [];
   const stack = []; // open blocks: {indent, kind, cond, bound}
   let throttled = false;
+  let editorOnly = false; // after `if not Engine.is_editor_hint(): return` at the top of the function
   for (const l of fn.lines) {
     while (stack.length && l.indent <= stack[stack.length - 1].indent) stack.pop();
     const code = l.code.trim();
@@ -88,20 +102,51 @@ function annotate(fn) {
     const lambda = free.search(/\bfunc\b/);
     if (lambda >= 0) free = free.slice(0, lambda); // a lambda body runs later, not now
     const editorIf = kw === "if" && /^if\s+Engine\.is_editor_hint\(\)\s*:/.test(code);
-    out.push({ free, loops: stack.filter((b) => b.kind === "loop").map((b) => b.bound), editor: editorIf || stack.some((b) => b.kind === "editor"), thread: stack.some((b) => b.kind === "thread") });
+    out.push({ free, loops: stack.filter((b) => b.kind === "loop").map((b) => b.bound), editor: editorOnly || editorIf || stack.some((b) => b.kind === "editor"), thread: stack.some((b) => b.kind === "thread") });
     const cond = colon >= 0 ? code.slice(2, colon) : "";
-    if (colon >= 0 && /^return\b/.test(code.slice(colon + 1).trim()) && THROTTLE.test(cond)) throttled = true;
+    const returns = colon >= 0 && /^return\b/.test(code.slice(colon + 1).trim());
+    if (returns && THROTTLE.test(cond)) throttled = true;
+    if (returns && stack.length === 0 && NOT_EDITOR.test(cond)) editorOnly = true;
     const inner = stack[stack.length - 1];
     if (/^return\b/.test(code) && inner?.kind === "cond" && THROTTLE.test(inner.cond)) throttled = true;
+    if (/^return\b/.test(code) && stack.length === 1 && inner.kind === "cond" && inner.kw === "if" && NOT_EDITOR.test(inner.cond)) editorOnly = true;
     if (!code.endsWith(":")) continue;
     let kind = "other";
     if (/\bfunc\b/.test(code)) kind = /(?:\.start|\badd_task|\badd_group_task)\(\s*func\b/.test(code) ? "thread" : "lambda";
     else if (editorIf) kind = "editor";
     else if (kw === "for" || kw === "while") kind = "loop";
     else if (kw) kind = "cond";
-    stack.push({ indent: l.indent, kind, cond, bound: kw === "for" ? loopBound(code) : Infinity });
+    stack.push({ indent: l.indent, kind, kw, cond, bound: kw === "for" ? loopBound(code) : Infinity });
   }
   return out;
+}
+
+/**
+ * The functions of a script that Godot calls every frame: {frame, physics}. _process, _physics_process and
+ * _integrate_forces; functions connected to a per-frame signal (not CONNECT_ONE_SHOT); and _draw when a per-frame
+ * function of the script calls queue_redraw() on itself.
+ */
+export function frameRoots(scan) {
+  const frame = new Set(FRAME_ROOTS);
+  const physics = new Set(PHYSICS_ROOTS);
+  for (const l of scan.lines) {
+    if (l.indent < 0 || !/connect\s*\(/.test(l.code)) continue;
+    const src = l.raw.slice(0, l.code.length); // the code with its strings (connect("process_frame", ...)), no comment
+    for (const m of src.matchAll(FRAME_SIGNAL)) {
+      const rest = src.slice(m.index + m[0].length);
+      if (/\bCONNECT_ONE_SHOT\b/.test(rest)) continue;
+      const c = CALLBACK.exec(rest);
+      const name = c?.[1] ?? c?.[2];
+      if (!name || name === "func") continue;
+      frame.add(name);
+      if ((m[1] ?? m[3]) === "physics_frame") physics.add(name);
+    }
+  }
+  if (scan.funcs.some((f) => f.name === "_draw")) {
+    const perFrame = reachable(scan, frame, (fn, i) => fn.lines[i].code);
+    if (scan.funcs.some((f) => perFrame.has(f.name) && f.lines.some((l) => REDRAW_SELF.test(l.code)))) frame.add("_draw");
+  }
+  return { frame, physics };
 }
 
 /** Functions reachable from `start` through calls in this file; `part(fn, i)` is the code of line i that counts. */
@@ -150,6 +195,50 @@ function instanceCalls(code, pairs) {
   return new RegExp(alts.join("|"));
 }
 
+// Calls that need the physics server's state: with physics/3d/run_on_separate_thread they work only in the physics
+// process (space_get_direct_state and body_get_direct_state return null outside the sync window around it).
+const PHYSICS_CALL = /\bdirect_space_state\b|\bget_direct_space_state\(|\b(?:space|body)_get_direct_state\(|\bbody_test_motion\(|\.force_(?:raycast|shapecast)_update\(|\.(?:intersect_ray|intersect_shape|intersect_point|cast_motion|collide_shape|get_rest_info)\(|(?<![\w])(?:move_and_slide|move_and_collide|test_move)\(/;
+const CS_PHYSICS_CALL = /\bDirectSpaceState\b|\bGetDirectSpaceState\(|\b(?:Space|Body)GetDirectState\(|\bBodyTestMotion\(|\.Force(?:Raycast|Shapecast)Update\(|\.(?:IntersectRay|IntersectShape|IntersectPoint|CastMotion|CollideShape|GetRestInfo)\(|\b(?:MoveAndSlide|MoveAndCollide|TestMove)\(/;
+const TWO_D = /2D\b|_2d\b/;
+const CS_KEYWORDS = new Set(["if", "for", "foreach", "while", "switch", "catch", "lock", "using", "return", "new", "nameof", "typeof", "sizeof", "when", "fixed"]);
+
+/**
+ * Places in the game's scripts (GDScript and C#, third-party addons too) that use the 3D physics state outside the
+ * physics process: space and body state, ray and shape queries, RayCast3D/ShapeCast3D forced updates and motion
+ * tests in a function that something other than _physics_process, _integrate_forces or a physics_frame callback
+ * reaches, or at class level. Cross-script calls are not followed. [{file, line, func, code}]
+ */
+export function physicsCallsOutsidePhysics(project) {
+  const out = [];
+  const skip = (f) => f.startsWith("addons/gameoptimizer/") || /(^|\/)(tests?|qa|gut|gdunit4?)\//.test(f);
+  for (const f of project.ext(".gd")) {
+    const text = skip(f) ? null : project.text(f);
+    if (!text || !PHYSICS_CALL.test(text)) continue;
+    const scan = scanScript(text);
+    if ((scan.toolScript && /extends\s+Editor/.test(text)) || /2D$/.test(scan.extends ?? "")) continue;
+    const inPhysics = reachable(scan, frameRoots(scan).physics, (fn, i) => fn.lines[i].code);
+    const fromElsewhere = reachable(scan, scan.funcs.map((fn) => fn.name).filter((n) => !inPhysics.has(n)), (fn, i) => fn.lines[i].code);
+    for (const l of scan.lines) {
+      if (l.indent < 0 || l.func === undefined || !PHYSICS_CALL.test(l.code) || TWO_D.test(l.code)) continue; // l.func undefined: a func line
+      if (l.func !== null && inPhysics.has(l.func) && !fromElsewhere.has(l.func)) continue;
+      out.push({ file: f, line: l.n, func: l.func, code: l.raw.trim().slice(0, 140) });
+    }
+  }
+  for (const f of project.ext(".cs")) {
+    const text = skip(f) ? null : project.text(f);
+    if (!text || !CS_PHYSICS_CALL.test(text)) continue;
+    let method = null;
+    for (const [i, line] of text.split("\n").entries()) {
+      const code = line.replace(/\/\/.*$/, "");
+      const m = /\b(?:void|bool|int|float|double|Vector[23]|Variant|Godot\.\w+|\w+)\s+(\w+)\s*\([^;]*$/.exec(code);
+      if (m && !CS_KEYWORDS.has(m[1])) method = m[1];
+      if (!CS_PHYSICS_CALL.test(code) || TWO_D.test(code) || method === "_PhysicsProcess" || method === "_IntegrateForces") continue;
+      out.push({ file: f, line: i + 1, func: method, code: line.trim().slice(0, 140) });
+    }
+  }
+  return out;
+}
+
 export function analyzeScripts(project, { maxFiles = 4000 } = {}) {
   const hits = new Map(); // rule id → [{file, line, func, code, via}]
   const rootSearch = [];
@@ -165,12 +254,14 @@ export function analyzeScripts(project, { maxFiles = 4000 } = {}) {
     if (!text) continue;
     const scan = scanScript(text);
     if (scan.toolScript && /extends\s+Editor/.test(text)) continue;
-    const hot = hotFunctions(scan);
+    const roots = frameRoots(scan).frame;
     if (scan.funcs.some((x) => x.name === "_process" || x.name === "_physics_process")) processScripts++;
     const threaded = /WorkerThreadPool|Thread\.new\(\)/.test(text);
     const code = scan.lines.map((l) => l.code).join("\n");
     const ann = new Map(scan.funcs.map((fn) => [fn, annotate(fn)]));
-    const frame = reachable(scan, FRAME_CALLBACKS, (fn, i) => ann.get(fn)[i].free);
+    // Calls from editor-only lines do not make a function part of the game's frame.
+    const hot = reachable(scan, roots, (fn, i) => (ann.get(fn)[i].editor ? "" : fn.lines[i].code));
+    const frame = reachable(scan, roots, (fn, i) => (ann.get(fn)[i].editor ? "" : ann.get(fn)[i].free));
     const threadFns = reachable(scan, threadNames, (fn, i) => fn.lines[i].code);
     const instance = new Map(RULES.filter((r) => r.instance).map((r) => [r.id, instanceCalls(code, r.instance)]));
     const testScript = TEST_SCRIPT.test(text);
@@ -180,7 +271,7 @@ export function analyzeScripts(project, { maxFiles = 4000 } = {}) {
     const reuses = /pool/i.test(code.replace(/WorkerThreadPool/g, "")) || /\bload_threaded_(?:request|get)\(/.test(code);
     const churn = []; // {r, hit, kinds}: hits of rules that need both of their patterns in one script
     for (const fn of scan.funcs) {
-      const direct = HOT_FUNCS.has(fn.name) && fn.name !== "_input" && fn.name !== "_unhandled_input";
+      const direct = roots.has(fn.name);
       const isHot = hot.has(fn.name);
       for (const [i, l] of fn.lines.entries()) {
         const s = { isHot, frame: frame.has(fn.name), a: ann.get(fn)[i], threadFns, mainLoop };
@@ -192,10 +283,12 @@ export function analyzeScripts(project, { maxFiles = 4000 } = {}) {
           if (r.scope === "loop" && (l.loopDepth < 1 || l.smallLoop || /^\s*(for|while)\b/.test(l.code) && l.loopDepth < 1)) continue;
           if (r.scope === "loop" && /^_?(test|debug|bench)/.test(fn.name)) continue;
           if (r.gameOnly && (testScript || s.a.editor || !SCOPES[r.scope](s, r, fn))) continue;
+          if (s.a.editor && PER_FRAME.has(r.scope)) continue; // runs in the editor only, not in the game's frames
           if (r.id === "script/physics-query-in-loop" && !physics) continue; // TriangleMesh has an intersect_ray too
-          const part = r.scope === "frame" ? s.a.free : l.code;
+          // skipIfGuarded: only code that runs on every call (not under an if, elif, else, match or lambda, nor after
+          // a throttling return) counts, so a debug print behind a key press is quiet and one in a loop is not.
+          const part = r.scope === "frame" || r.skipIfGuarded ? s.a.free : l.code;
           if (!r.re.test(part) && !instance.get(r.id)?.test(part)) continue;
-          if (r.skipIfGuarded && l.indent > fn.indent + 8) continue; // inside an if: probably a guarded debug print
           if (r.unguardedOnly && l.indent > fn.indent + 4) continue; // only at the top level of the function
           if (r.id === "script/lookup-every-frame" && /@onready|\bvar\s+\w+\s*:?=.*\bif\b/.test(l.code)) continue;
           // A load() in a helper that a per-frame function calls is often a cached lookup: report it apart, lower.
