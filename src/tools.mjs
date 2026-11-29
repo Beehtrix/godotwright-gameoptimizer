@@ -59,7 +59,7 @@ function pickScene(project, scene) {
     return rel;
   }
   const world = new World(project);
-  const streamed = streamedScenes(project);
+  const streamed = project.streamedScenes();
   const main = project.mainScene;
   if (main && main.endsWith(".tscn") && project.exists(main) && !streamed.generated(main)) {
     const sum = summarize(world.flatten(main));
@@ -307,7 +307,7 @@ export const TOOLS = [
     name: "optimizer_bench",
     title: "Measure the game",
     description:
-      "Runs the game in Godot with the probe and returns measured numbers: frame time percentiles, hitches (with position and what was loading), draw calls, primitives, video and texture memory, node count, and a screenshot per station. The camera follows a route through the predicted hotspots; the route is made once and reused, so runs before and after a fix see the same views. Give the first run label \"baseline\". Needs Godot 4 (pass godot or set GODOT); imports the project first when needed. Without a display on Linux it uses xvfb; headless measures CPU-side cost only.",
+      "Runs the game in Godot with the probe and returns measured numbers: frame time percentiles, hitches (with position and what was loading), draw calls, primitives, video and texture memory, node count, and a screenshot per station. It also says what bounds the frame at each station and over the run (bound: gpu, cpu-render, script, physics, vsync, or unknown with the reason, e.g. headless or a software renderer), from the time of every frame split into script, physics, CPU rendering and GPU, and the draw calls of each pass (visible, shadow, canvas); bound.fixes are the fixes that matter most for it. The camera follows a route through the predicted hotspots; the route is made once and reused, so runs before and after a fix see the same views. Give the first run label \"baseline\". Needs Godot 4 (pass godot or set GODOT); imports the project first when needed. Without a display on Linux it uses xvfb; headless measures CPU-side cost only.",
     inputSchema: {
       type: "object",
       properties: {
@@ -332,6 +332,9 @@ export const TOOLS = [
     async handler(a) {
       const r = await bench(a.project ?? ".", { scene: a.scene, label: a.label, frames: a.frames, warmup: a.warmup, mode: a.mode, tier: a.tier, resolution: a.resolution, renderer: a.renderer, headless: a.headless, route: a.route, reimport: a.reimport, godot: a.godot, fixedFps: a.fixed_fps });
       const rep = r.report;
+      const bound = rep.bound; // bench() judges every report it writes
+      const at = (i) => bound.stations.find((v) => v.index === i) ?? {};
+      const next = r.label === "baseline" ? "Apply a fix, run optimizer_bench with another label, then optimizer_compare." : `optimizer_compare {"baseline": "baseline", "run": "${r.label}"}`;
       return {
         label: r.label,
         scene: r.scene,
@@ -347,20 +350,24 @@ export const TOOLS = [
         hitches: (rep.hitches ?? []).slice(0, 5),
         pipeline_compiles: rep.pipeline_compiles,
         monitors: rep.monitors,
-        stations: (rep.stations ?? []).map((s) => ({ index: s.index, pos: s.pos, frame_ms_p50: s.frame_ms?.p50, draw_calls: s.draw_calls, primitives: s.primitives, shot: s.shot })),
+        // What bounds the frame: the summary over the stations (or the run), and the verdict of each station below.
+        bound: { bound: bound.bound, label: bound.label, counts: bound.counts, text: bound.text, fixes: bound.fixes, run: { label: bound.run.label, rule: bound.run.rule, ms: bound.run.ms } },
+        timing: rep.timing,
+        passes: rep.passes,
+        stations: (rep.stations ?? []).map((s) => ({ index: s.index, pos: s.pos, frame_ms_p50: s.frame_ms?.p50, draw_calls: s.draw_calls, primitives: s.primitives, bound: at(s.index).label, rule: at(s.index).rule, shares: at(s.index).shares, passes: s.passes, shot: s.shot })),
         streamers: rep.streamers,
         errors: r.errors,
         warnings: rep.warnings,
         report_file: r.file,
         shots: r.shots,
-        next: r.label === "baseline" ? "Apply a fix, run optimizer_bench with another label, then optimizer_compare." : `optimizer_compare {"baseline": "baseline", "run": "${r.label}"}`,
+        next: `${bound.text}. ${next}`,
       };
     },
   },
   {
     name: "optimizer_compare",
     title: "Compare two measurements",
-    description: "Compares a run with a baseline: every metric before and after with a verdict (better, same, worse; changes within the noise margin count as same), each station's frame time and draw calls, and the station screenshots compared pixel by pixel so an optimization that changed the picture is caught. The verdict says whether to keep the last fix.",
+    description: "Compares a run with a baseline: every metric before and after with a verdict (better, same, worse; changes within the noise margin count as same), each station's frame time, draw calls and bound, and the station screenshots compared pixel by pixel so an optimization that changed the picture is caught. The verdict says whether to keep the last fix; frame says which part of the frame (GPU, CPU rendering, scripts, physics) the fix moved, how the shares and the bound changed, and what to cut next.",
     inputSchema: {
       type: "object",
       required: ["run"],

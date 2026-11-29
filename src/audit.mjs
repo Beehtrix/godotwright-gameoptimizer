@@ -25,10 +25,15 @@ export { TARGETS } from "./config.mjs";
 
 const SEVERITY = { high: 0, medium: 1, low: 2, info: 3 };
 
-/** Scenes worth a world model: the main scene and every scene no other scene instances, largest first. */
+/**
+ * Scenes worth a world model: the main scene and every scene no other scene instances, largest first. The chunk and
+ * stand-in scenes the partition fix wrote are not: they are parts of the scene they were cut from, which streams
+ * them (a prop placed only in chunks is still an instanced scene, not a world of its own).
+ */
 export function worldScenes(project, world, { scene, limit = 6 } = {}) {
   if (scene) return [project.rel(scene)];
   const scenes = project.ext(".tscn").filter((f) => !f.startsWith("addons/"));
+  const generated = project.streamedScenes().generated;
   const instanced = new Set();
   for (const f of scenes) {
     const sc = world.scene(f);
@@ -36,11 +41,11 @@ export function worldScenes(project, world, { scene, limit = 6 } = {}) {
     for (const n of sc.nodes.list) if (n.instance) instanced.add(n.instance);
   }
   const main = project.mainScene;
-  const tops = scenes.filter((f) => !instanced.has(f) || f === main);
+  const tops = scenes.filter((f) => (!instanced.has(f) || f === main) && !generated(f));
   // Rank by size on disk first (cheap), keep the main scene.
   const ranked = tops.map((f) => ({ f, size: (project.text(f) ?? "").length })).sort((a, b) => b.size - a.size).map((x) => x.f);
   const pick = ranked.slice(0, limit);
-  if (main && !pick.includes(main) && project.exists(main)) pick.unshift(main);
+  if (main && !pick.includes(main) && project.exists(main) && !generated(main)) pick.unshift(main);
   return pick;
 }
 
