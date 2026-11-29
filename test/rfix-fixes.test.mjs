@@ -7,12 +7,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, posix } from "node:path";
+import { fileURLToPath } from "node:url";
 import { call, read, snapshot } from "./helpers.mjs";
 import { ResourceFile } from "../src/godot/tscn.mjs";
 import { Project } from "../src/project.mjs";
 import { undo } from "../src/journal.mjs";
 
-const ROOT = join(dirname(new URL(import.meta.url).pathname), "..");
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 /** A project with these files (path → text or bytes), `main` as its main scene, and the runtime kit installed. */
 function project(main, files) {
