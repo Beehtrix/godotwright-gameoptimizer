@@ -186,7 +186,7 @@ worlds built from code. Installs as a Claude Code plugin or a Gemini CLI extensi
       record `launched_scene`, `requested_resolution` and the real window size. It finds the `fly-baseline` and
       `mobile-baseline` runs the MCP prompts make, and takes a `baseline` input.
     - `undo abc`, `undo 1.5` and `undo -1` inside a project are errors and undo nothing; a lone argument is the
-      project only when it is a folder that exists. A refused undo is an error (exit 2, `isError`) with its reason;
+      project only when it is a path that exists (the folder or a file in it). A refused undo is an error (exit 2, `isError`) with its reason;
       `--force` overrides only the edited-files refusal, as the README now says. The one-argument form keeps
       @KripakaraMN15's #22 behaviour and tests.
     - Fix inputs are range-checked: `pixels`, `load_radius` and `far_radius` above 0, the counts and sizes 0 or
