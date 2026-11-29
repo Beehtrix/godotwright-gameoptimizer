@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { join, dirname, resolve } from "node:path";
 import { parseSections } from "./godot/tscn.mjs";
 import { parseVariant } from "./godot/variant.mjs";
+import { OptimizerError } from "./project.mjs";
 
 const DIR = ".gameoptimizer";
 
@@ -153,10 +154,18 @@ function laterUses(project, entry, later) {
  * when a file the fix wrote was changed after it, so undo would overwrite or delete that work.
  */
 export function undo(project, id, { force = false } = {}) {
+  if (id === null) id = undefined;
+  // An id that is not a journal entry is an error, never "the last fix" (#22): the CLI exits 2, MCP sets isError.
+  if (id !== undefined && (!Number.isSafeInteger(id) || id < 1)) {
+    throw new OptimizerError(`Invalid undo ID "${id}". Expected a positive integer.`);
+  }
   const entries = journalEntries(project).filter((e) => !e.undone);
-  if (entries.length === 0) return { undone: null, message: "Nothing to undo." };
-  const entry = id === undefined || id === null ? entries[entries.length - 1] : entries.find((e) => e.id === Number(id));
-  if (!entry) return { undone: null, message: `No journal entry ${id}. Entries: ${entries.map(label).join(", ")}` };
+  if (entries.length === 0) {
+    if (id !== undefined) throw new OptimizerError(`No journal entry ${id}.`);
+    return { undone: null, message: "Nothing to undo." };
+  }
+  const entry = id === undefined ? entries[entries.length - 1] : entries.find((e) => e.id === id);
+  if (!entry) throw new OptimizerError(`No journal entry ${id}. Entries: ${entries.map(label).join(", ")}`);
   const all = [...entry.changed, ...entry.created, ...entry.deleted];
   const outside = all.filter((p) => {
     try {

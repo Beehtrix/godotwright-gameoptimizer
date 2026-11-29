@@ -171,6 +171,10 @@ worlds built from code. Installs as a Claude Code plugin or a Gemini CLI extensi
   overlay and MultiMesh, accepts an absolute `scene` and refuses one outside the project.
 - `optimizer_explain` no longer matches keys such as `constructor` to object internals.
 - Negative infinity is written as `inf_neg`, which Godot 4.3 can read.
+- `undo` refuses an id that is not a whole number (`undo abc`, `undo 1.5`, `undo --id abc`) with an error that
+  repeats what was typed, and an id that is not in the journal is an error too (exit 2 on the CLI, `isError` over
+  MCP) that lists the entries. Before, `undo abc` silently undid the last fix and `undo 99` exited 0. Thanks to
+  @KripakaraMN15! (#22, #24)
 
 ## 0.2.0
 

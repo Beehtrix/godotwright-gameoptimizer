@@ -125,6 +125,9 @@ const show = (v) => (v === undefined ? "nothing" : typeof v === "number" && !Num
  * value that a fix writes into the project. An input set to null counts as left out. Object inputs are read by
  * their tool. Returns the arguments without the null inputs.
  */
+// Inputs whose handler checks them itself with its own message (undo ids, #22: "Invalid undo ID ...").
+const OWN_CHECK = { optimizer_undo: new Set(["id"]) };
+
 export function validateArgs(tool, args) {
   const props = tool.inputSchema.properties ?? {};
   const out = {};
@@ -138,7 +141,7 @@ export function validateArgs(tool, args) {
   const kind = { number: "a number", integer: "a whole number", boolean: "true or false", string: "a string" };
   for (const [name, def] of Object.entries(props)) {
     const value = out[name];
-    if (value === undefined || !def?.type) continue;
+    if (value === undefined || !def?.type || OWN_CHECK[tool.name]?.has(name)) continue;
     const flag = `--${name.replace(/_/g, "-")}`;
     if (def.type === "array") {
       const item = def.items?.type;

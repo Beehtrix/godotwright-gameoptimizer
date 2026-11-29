@@ -159,7 +159,8 @@ test("tools/call: every schema type is checked before the handler runs, null cou
       ["optimizer_fix", { fix: "lights", paraboloid: "true" }, /^--paraboloid must be true or false, got "true"\./],
       ["optimizer_fix", { fix: "settings", dry_run: 1 }, /^--dry-run must be true or false, got 1\./],
       ["optimizer_fix", { fix: "ranges", scene: 7 }, /^--scene must be a string, got 7\./],
-      ["optimizer_undo", { id: "1" }, /^--id must be a number, got "1"\./],
+      // undo checks its id itself (#22): a string id is refused with undo's own message, never undone.
+      ["optimizer_undo", { id: "1" }, /^Invalid undo ID "1"\. Expected a positive integer\./],
       ["optimizer_audit", { min_severity: "bogus" }, /^--min-severity must be one of high, medium, low, info, got "bogus"/],
       ["optimizer_explain", { topic: ["streaming"] }, /^--topic must be a string/],
     ];
@@ -189,7 +190,7 @@ test("CLI: a value that is not of the option's type is exit 2 with the option an
       [["costmap", d.dir, "--cell-size", "abc"], /^error: --cell-size must be a number, got "abc"\./],
       [["fix", "ranges", d.dir, "--pixels", ""], /^error: --pixels must be a number, got ""\./],
       [["fix", "lights", d.dir, "--paraboloid=yes"], /^error: --paraboloid must be true or false, got "yes"\./],
-      [["undo", d.dir, "--id", "one"], /^error: --id must be a number, got "one"\./],
+      [["undo", d.dir, "--id", "one"], /^error: --id must be a whole number \(a journal entry\), got "one"\./],
     ]) {
       const r = await cli(argv);
       assert.equal(r.code, 2, argv.join(" "));

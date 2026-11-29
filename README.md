@@ -288,7 +288,7 @@ rendering, ranges, instancing and partition do. The audit's plan marks those ste
 | `optimizer_textures` | `textures` | GPU memory per texture, largest first. |
 | `optimizer_unused` | `unused` | Files nothing refers to, by folder with their size. Read-only; `--exclude-filter` gives the `export_presets.cfg` line that keeps them out of the build. |
 | `optimizer_fix` | `fix <name>` | `install`, `policy`, `settings`, `physics`, `export`, `textures`, `audio`, `lods`, `lights`, `ranges`, `instancing`, `partition`, `origin`. `dry_run` supported. |
-| `optimizer_undo` | `undo [id]` | Takes a fix back; `--list` shows the journal. Refused when a later fix depends on it or a file the fix wrote was edited since; `--force` undoes it anyway. |
+| `optimizer_undo` | `undo [id] [project]` | Takes a fix back: the latest entry, or the journal entry `id` (a whole number in the journal; anything else is an error). `--list` shows the journal. Refused when a later fix depends on it or a file the fix wrote was edited since; `--force` undoes it anyway. |
 | `optimizer_bench` | `bench` | Runs the game with the probe: percentiles, hitches with position and cause, monitors, draw calls per pass, screenshots, and what bounds the frame at each station. `stations` or `fly`. |
 | `optimizer_compare` | `compare <run>` | Baseline against a run, per metric, per station and per screenshot, and which part of the frame the fix moved. Exit code 1 on a regression. |
 | `optimizer_history` | `history` | Every benchmark run, oldest first, with the change of p50, p99, draw calls and video memory against the baseline. |

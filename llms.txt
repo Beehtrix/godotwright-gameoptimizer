@@ -18,7 +18,7 @@ path is an error, never another godot on the PATH).
 - optimizer_textures: GPU memory per texture.
 - optimizer_unused: files nothing refers to, by folder with their size. Read-only; exclude_filter gives the export_presets.cfg line.
 - optimizer_fix: install | policy | settings | physics | export | textures | audio | lods | lights | ranges | instancing | partition | origin. dry_run supported. physics takes interpolation (default true) and max_steps; export takes preset; audio takes min_seconds; origin takes threshold and needs install.
-- optimizer_undo: take a fix back; every fix is journaled. Refused when a later fix depends on it or a file the fix wrote was edited since (force: true overwrites).
+- optimizer_undo: take a fix back: the latest journal entry, or id (a positive whole number that is in the journal; invalid and unknown ids are errors). Refused when a later fix depends on it or a file the fix wrote was edited since (force: true overwrites).
 - optimizer_bench: run the game in Godot, measure frame times, hitches, draw calls per pass, memory, screenshots, and what bounds the frame per station (gpu, cpu-render, script, physics, vsync, or unknown: headless, software renderer).
 - optimizer_compare: before and after, per metric and per screenshot, with a verdict, and which part of the frame the fix moved. Keep a fix only on "improvement, picture unchanged".
 - optimizer_history: every benchmark run, oldest first, with the change against the baseline.

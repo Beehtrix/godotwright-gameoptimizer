@@ -30,7 +30,10 @@ A call without `project` uses `$GAMEOPTIMIZER_PROJECT`, else the current folder.
    `stations` mode with a display before you keep it.
    `frame.text` of the comparison says which part of the frame the fix moved. When it says that part did not limit
    the frame, the next fix should cut the part it names.
-5. For findings without a fix, call `optimizer_explain {topic: "<finding id>"}` and change the code or content
+5. To undo explicitly, call `optimizer_undo {project, id?: number}`. Omit `id` to undo the latest
+   journal entry. A supplied ID must be a positive integer that exists in the journal; invalid
+   or unknown IDs return errors.
+6. For findings without a fix, call `optimizer_explain {topic: "<finding id>"}` and change the code or content
    yourself. Re-run the audit: the finding should be gone.
 
 `optimizer_history {project}` lists every run against the baseline.
