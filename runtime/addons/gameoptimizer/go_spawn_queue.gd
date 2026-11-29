@@ -54,14 +54,17 @@ func _process(_delta: float) -> void:
 		var item: Dictionary = _queue.pop_front()
 		var parent: Variant = item["parent"]
 		var what: Variant = item["what"]
+		# A node freed while it waited: `is` on a freed instance is a script error, so this test comes first.
+		if typeof(what) == TYPE_OBJECT and not is_instance_valid(what):
+			continue
 		if not is_instance_valid(parent):
-			if what is Node and is_instance_valid(what) and not (what as Node).is_inside_tree():
+			if what is Node and not (what as Node).is_inside_tree():
 				(what as Node).queue_free()
 			continue
 		var node: Node = null
 		if what is PackedScene:
 			node = (what as PackedScene).instantiate()
-		elif what is Node and is_instance_valid(what):
+		elif what is Node:
 			node = what
 		if node == null:
 			continue

@@ -1,7 +1,7 @@
 // Fixes that rewrite scenes: light distance fade, visibility ranges, shadow casters and instancing.
 import { ResourceFile, makeSection } from "../godot/tscn.mjs";
 import { num, aabbRadius, toTransform, writeTransform } from "../godot/variant.mjs";
-import { distanceForPixels, instancingGroups } from "../analyze/world.mjs";
+import { distanceForPixels, instancingGroups, paraboloidCandidate, rangeSections, MIN_RANGE, TINY_SHADOW_RADIUS } from "../analyze/world.mjs";
 import { World } from "../world.mjs";
 import { autoCellSize, validateCellSize } from "../costmap.mjs";
 
@@ -64,7 +64,7 @@ export function fixLights(project, tx, { scene, paraboloid = false, fadeFactor =
       edits.touch(o.scene);
       faded++;
     }
-    if (paraboloid && o.type === "OmniLight3D" && o.shadow && o.shadowMode === 1 && o.range <= 25) {
+    if (paraboloid && paraboloidCandidate(o)) {
       s.set("omni_shadow_mode", "0");
       edits.touch(o.scene);
       modes++;
@@ -74,21 +74,14 @@ export function fixLights(project, tx, { scene, paraboloid = false, fadeFactor =
   return { lights_faded: faded, omni_dual_paraboloid: modes };
 }
 
-export function fixRanges(project, tx, { scene, pixels = 6, shadows = true, maxRange, fade = false, minRange = 30 } = {}) {
+export function fixRanges(project, tx, { scene, pixels = 6, shadows = true, maxRange, fade = false, minRange = MIN_RANGE } = {}) {
   const { flat } = flatOf(project, scene);
   const edits = new SceneEdits(project, tx);
   const cams = flat.objects.filter((o) => o.kind === "camera");
   const far = maxRange ?? (cams.length ? Math.max(...cams.map((c) => c.far)) : 4000) * 0.9;
-  // One node section can be many objects (a scene placed many times): size the range for the largest of them.
-  const radius = new Map();
-  for (const o of flat.objects) {
-    if (o.kind !== "mesh" || !o.aabb || o.modelPath || o.skinned) continue;
-    const key = `${o.scene}|${o.local}`;
-    const r = aabbRadius(o.aabb);
-    const e = radius.get(key);
-    if (!e) radius.set(key, { o, r, hasRange: o.visEnd > 0 });
-    else if (r > e.r) e.r = r;
-  }
+  // One node section can be many objects (a scene placed many times): size the range for the largest of them. The
+  // rules count with the same sections (src/analyze/world.mjs), so what they report is what this changes.
+  const radius = rangeSections(flat);
   let ranged = 0;
   let unshadowed = 0;
   const sample = [];
@@ -107,7 +100,7 @@ export function fixRanges(project, tx, { scene, pixels = 6, shadows = true, maxR
         if (sample.length < 8) sample.push({ node: o.path, radius_m: Math.round(r * 100) / 100, range_m: d });
       }
     }
-    if (shadows && o.castShadow && r < 0.35) {
+    if (shadows && o.castShadow && r < TINY_SHADOW_RADIUS) {
       s.set("cast_shadow", "0");
       edits.touch(o.scene);
       unshadowed++;
@@ -118,6 +111,30 @@ export function fixRanges(project, tx, { scene, pixels = 6, shadows = true, maxR
 }
 
 const INSTANCING_PROPS = new Set(["transform", "mesh", "cast_shadow", "gi_mode", "material_override", "surface_material_override/0", "visibility_range_end", "visibility_range_end_margin", "visibility_range_fade_mode", "layers", "lod_bias"]);
+// How a GeometryInstance3D draws, with the defaults of Godot 4 (GeometryInstance3D, VisualInstance3D.layers): one
+// MultiMeshInstance3D has one value of each for all its instances, so only nodes that agree are merged.
+const RENDER_PROPS = { cast_shadow: 1, gi_mode: 1, layers: 1, lod_bias: 1, visibility_range_fade_mode: 0 };
+
+/**
+ * The material_override a MultiMeshInstance3D needs to draw a node as it was drawn: its material_override (which
+ * Godot uses instead of every surface material), else the surface 0 override of a mesh with one surface. undefined:
+ * the mesh's own materials. null: no single override can do it (a surface override on a mesh with more surfaces, or
+ * a mesh whose surface count is not known from the files).
+ */
+function mergedMaterial(s, o) {
+  if (s.has("material_override")) return s.rawOf("material_override");
+  if (!s.has("surface_material_override/0")) return undefined;
+  const surfacesKnown = o.primitive || o.triangles != null;
+  return surfacesKnown && o.surfaces === 1 ? s.rawOf("surface_material_override/0") : null;
+}
+
+function renderKey(s, material) {
+  const parts = Object.entries(RENDER_PROPS).map(([k, d]) => {
+    const v = s.get(k);
+    return `${k}=${typeof v === "number" ? v : v === undefined ? d : s.rawOf(k)}`;
+  });
+  return `${parts.join("|")}|m=${material === undefined ? "" : material.replace(/\s+/g, "")}`;
+}
 
 /**
  * Replaces groups of identical MeshInstance3D siblings by one MultiMeshInstance3D per world cell. Nodes with a
@@ -152,18 +169,22 @@ export function fixInstancing(project, tx, { scene, cellSize, minCount = 12, min
   let nodesMade = 0;
   const report = [];
   for (const g of groups) {
-    // Split by parent: instance transforms are local to the parent.
+    // Split by parent (instance transforms are local to the parent) and by how the nodes draw: shadow mode, layers,
+    // GI mode, LOD bias, fade mode and material must be the same for every instance of one MultiMesh.
     const byParent = new Map();
     for (const o of g.items) {
       const s = byPath.get(o.local);
       if (!s || s.attrs.groups || s.attrs.instance || childCount.get(o.local) || referenced.has(String(s.attrs.name))) continue;
       if (s.attrs.owner !== undefined || s.attrs.index !== undefined) continue;
       if (!s.props.every((p) => INSTANCING_PROPS.has(p.key))) continue;
+      const material = mergedMaterial(s, o);
+      if (material === null) continue;
       const parent = String(s.attrs.parent);
-      if (!byParent.has(parent)) byParent.set(parent, []);
-      byParent.get(parent).push({ o, s });
+      const key = `${parent}\n${renderKey(s, material)}`;
+      if (!byParent.has(key)) byParent.set(key, { parent, material, items: [] });
+      byParent.get(key).items.push({ o, s });
     }
-    for (const [parent, items] of byParent) {
+    for (const { parent, material, items } of byParent.values()) {
       if (items.length < minCount) continue;
       // Bin by cell; what is too sparse for a cell is binned again at twice and four times the size.
       for (const it of items) it.t = toTransform(it.s.get("transform"));
@@ -208,8 +229,8 @@ export function fixInstancing(project, tx, { scene, cellSize, minCount = 12, min
         file.sub.set(id, sub);
         added.push(sub);
         const props = { transform: writeTransform([1, 0, 0, 0, 1, 0, 0, 0, 1, ox, oy, oz]), multimesh: `SubResource("${id}")` };
-        for (const k of ["cast_shadow", "gi_mode", "material_override", "layers"]) if (first.has(k)) props[k] = first.rawOf(k);
-        if (first.has("surface_material_override/0")) props.material_override = first.rawOf("surface_material_override/0");
+        for (const k of Object.keys(RENDER_PROPS)) if (first.has(k)) props[k] = first.rawOf(k);
+        if (material !== undefined) props.material_override = material;
         // The cell is culled as one box: its range is the range of its largest instance plus the cell's half diagonal.
         const existing = Math.max(...list.map((it) => it.o.visEnd || 0));
         const allRanged = list.every((it) => it.o.visEnd > 0);
@@ -219,9 +240,11 @@ export function fixInstancing(project, tx, { scene, cellSize, minCount = 12, min
           props.visibility_range_end_margin = num(Math.max(2, Math.round(range * 0.08)));
         }
         // Sibling names must be unique: two groups can share a mesh (one casts shadows, one does not).
+        // Keys as ResourceFile.nodePath writes them: a child of the root is its bare name.
+        const pathOf = (n) => (parent === "." ? n : `${parent}/${n}`);
         let name = `MM_${meshName}_${cx}_${cz}${scale > 1 ? `_x${scale}` : ""}`.replace(/-/g, "m");
-        for (let k = 2; usedNames.has(`${parent}/${name}`); k++) name = name.replace(/(_v\d+)?$/, `_v${k}`);
-        usedNames.add(`${parent}/${name}`);
+        for (let k = 2; usedNames.has(pathOf(name)); k++) name = name.replace(/(_v\d+)?$/, `_v${k}`);
+        usedNames.add(pathOf(name));
         const node = makeSection("node", { name, type: "MultiMeshInstance3D", parent }, props);
         node.after = list[0].s;
         added.push(node);

@@ -1,8 +1,12 @@
-// Fixes that edit project.godot and .import files.
+// Fixes that edit project.godot and .import files. Both are edited as sections (src/godot/tscn.mjs): what a fix
+// does not set is written back byte for byte, comments, multi-line values and CRLF line endings included.
+import { createHash } from "node:crypto";
 import { parseSections, writeSections, makeSection } from "../godot/tscn.mjs";
 import { writeVariant } from "../godot/variant.mjs";
 import { recommendedSettings } from "../analyze/settings.mjs";
-import { textureInventory } from "../analyze/textures.mjs";
+import { textureInventory, importedSize } from "../analyze/textures.mjs";
+import { exportsDesktop } from "../analyze/targets.mjs";
+import { vramBytes } from "../godot/image.mjs";
 import { readModel } from "../godot/glb.mjs";
 
 /** Sets project settings in the text of project.godot. `values` maps full paths to JS values or raw strings ({raw}). */
@@ -13,6 +17,7 @@ export function editProjectSettings(text, values) {
     const tag = path.slice(0, slash);
     const key = path.slice(slash + 1);
     let sec = sections.find((s) => s.tag === tag);
+    if (!sec && value === undefined) continue; // nothing to remove: no empty section either
     if (!sec) {
       sec = makeSection(tag, {});
       sec.ini = true;
@@ -26,8 +31,7 @@ export function editProjectSettings(text, values) {
     if (value === undefined) sec.remove(key);
     else sec.set(key, value && typeof value === "object" && "raw" in value ? value.raw : writeVariant(value));
   }
-  let out = writeSections(sections);
-  return out.replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n");
+  return writeSections(sections);
 }
 
 export function fixSettings(project, tx, ctx) {
@@ -54,15 +58,41 @@ function setImportParams(project, tx, resPath, params) {
     }
   }
   if (!changed) return false;
-  tx.write(file, writeSections(sections).replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n"));
+  tx.write(file, writeSections(sections));
   // Godot re-imports a file when its .md5 stamp is missing.
-  const remap = sections.find((s) => s.tag === "remap");
-  const dest = remap?.get("path") ?? remap?.get("path.s3tc") ?? remap?.get("path.bptc");
-  if (typeof dest === "string") {
-    const md5 = project.rel(dest).replace(/\.[^.\/]+$/, ".md5");
-    if (project.exists(md5)) tx.delete(md5);
-  }
+  const md5 = importStamp(project, resPath, sections);
+  if (md5 && project.exists(md5)) tx.delete(md5);
   return true;
+}
+
+/**
+ * The .md5 stamp Godot keeps for an imported file: `<imported dir>/<file>-<md5 of its res:// path>.md5`
+ * (ResourceFormatImporter::get_import_base_path + ".md5", read by EditorFileSystem::_test_for_reimport). The
+ * imported files share that base: `<base>.ctex`, or `<base>.s3tc.ctex` and `<base>.etc2.ctex` for a VRAM-compressed
+ * texture, so the stamp is the first remap path cut after `<file>-<id>`, else built from the source path.
+ */
+export function importStamp(project, resPath, sections) {
+  const remap = sections.find((s) => s.tag === "remap");
+  const file = resPath.split("/").pop();
+  const dests = (remap?.props ?? []).filter((p) => p.key === "path" || p.key.startsWith("path.")).map((p) => remap.get(p.key)).filter((v) => typeof v === "string");
+  for (const d of dests) {
+    const rel = project.rel(d);
+    const slash = rel.lastIndexOf("/");
+    const name = rel.slice(slash + 1);
+    if (!name.startsWith(file + "-")) continue;
+    const id = name.slice(file.length + 1).split(".")[0];
+    if (id) return inside(project, `${rel.slice(0, slash + 1)}${file}-${id}.md5`);
+  }
+  const dir = dests.length ? project.rel(dests[0]).replace(/[^/]*$/, "") : ".godot/imported/";
+  return inside(project, `${dir}${file}-${createHash("md5").update(`res://${resPath}`).digest("hex")}.md5`);
+}
+
+function inside(project, rel) {
+  try {
+    return project.relInside(rel);
+  } catch {
+    return null; // a remap path that leads out of the project: not a stamp of ours to delete
+  }
 }
 
 export function fixTextures(project, tx, { sizeLimit = 0 } = {}) {
@@ -78,18 +108,33 @@ export function fixTextures(project, tx, { sizeLimit = 0 } = {}) {
       params["detect_3d/compress_to"] = 0;
     }
     if (!t.mipmaps && t.width >= 64) params["mipmaps/generate"] = true;
-    if (sizeLimit > 0 && Math.max(t.width, t.height) > sizeLimit) params["process/size_limit"] = sizeLimit;
+    // A cap only ever lowers the imported size: a texture already capped at or below it keeps its own cap.
+    if (sizeLimit > 0 && Math.max(t.width, t.height) > sizeLimit && !(t.sizeLimit > 0 && t.sizeLimit <= sizeLimit)) params["process/size_limit"] = sizeLimit;
     if (Object.keys(params).length === 0) continue;
     if (setImportParams(project, tx, t.path, params)) {
       done.push({ file: t.path, size: `${t.width}x${t.height}`, set: params });
       before += t.vram;
-      after += t.vramIfFixed ?? t.vram;
+      const compressed = t.compressed || "compress/mode" in params;
+      const size = importedSize(t.width, t.height, params["process/size_limit"] ?? (t.sizeLimit || 32768));
+      after += vramBytes({ ...size, alpha: t.alpha, channels: t.channels }, { compressed, mipmaps: t.mipmaps || "mipmaps/generate" in params, hdr: t.hdr, highQuality: t.highQuality, keepFormat: t.keepFormat && !compressed });
     }
   }
   const settings = {};
-  if (done.length && project.setting("rendering/textures/vram_compression/import_s3tc_bptc") !== true) settings["rendering/textures/vram_compression/import_s3tc_bptc"] = true;
+  // Desktop textures need S3TC/BPTC imported; not a game whose export presets ship only ETC2/ASTC (settings/recommended agrees).
+  if (done.length && project.setting("rendering/textures/vram_compression/import_s3tc_bptc") !== true && exportsDesktop(project) !== false) settings["rendering/textures/vram_compression/import_s3tc_bptc"] = true;
   if (Object.keys(settings).length) tx.write("project.godot", editProjectSettings(tx.writes.get("project.godot") ?? project.text("project.godot"), settings));
   return { textures: done.length, vram_mb_before: Math.round(before / 104857.6) / 10, vram_mb_after: Math.round(after / 104857.6) / 10, files: done.slice(0, 40), next: done.length ? "Re-import: `godot --headless --path <project> --import` (optimizer_bench does it for you)." : undefined };
+}
+
+/** Skinned meshes under this many triangles keep their import as it is: the lods fix leaves them alone. */
+export const SKINNED_LOD_MIN_TRIANGLES = 20000;
+
+/**
+ * Whether the lods fix leaves a model (readModel) alone: a skinned model under 20k triangles. The fix skips it and
+ * models/lods-disabled does not list it, so the step settles the finding.
+ */
+export function lodsSkipped(model) {
+  return (model?.skins ?? 0) > 0 && (model?.triangles ?? 0) < SKINNED_LOD_MIN_TRIANGLES;
 }
 
 export function fixLods(project, tx) {
@@ -102,20 +147,23 @@ export function fixLods(project, tx) {
     if (imp.param("meshes/create_shadow_meshes") === false) params["meshes/create_shadow_meshes"] = true;
     if (Object.keys(params).length === 0) continue;
     const model = readModel(project.abs(f));
-    if (model.skins > 0 && model.triangles < 20000) continue;
+    if (lodsSkipped(model)) continue;
     if (setImportParams(project, tx, f, params)) done.push({ file: f, triangles: model.triangles, set: params });
   }
   return { models: done.length, files: done.slice(0, 40), next: done.length ? "Re-import: `godot --headless --path <project> --import`." : undefined };
 }
 
-/** Models imported with LODs off: for the audit. */
+/**
+ * Models imported with LODs off, for the audit (models/lods-disabled): the ones the lods fix turns them on for. A
+ * model the fix leaves alone (lodsSkipped: skinned and under 20k triangles) is not listed.
+ */
 export function modelsWithoutLods(project) {
   const out = [];
   for (const f of project.ext(".glb", ".gltf")) {
     const imp = project.importOf(f);
     if (!imp || imp.importer !== "scene" || imp.param("meshes/generate_lods") !== false) continue;
     const model = readModel(project.abs(f));
-    if (model.triangles >= 3000) out.push({ file: f, triangles: model.triangles });
+    if (model.triangles >= 3000 && !lodsSkipped(model)) out.push({ file: f, triangles: model.triangles });
   }
   return out;
 }

@@ -1,6 +1,6 @@
 {
   "name": "godotwright-gameoptimizer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "mcpName": "io.github.laaielichter/godotwright-gameoptimizer",
   "description": "Performance optimizer for Godot 4 games, built for coding agents: MCP server and CLI that audit a project without Godot, predict rendering cost across an open world, apply reversible fixes (world streaming, per-cell instancing, visibility ranges, texture memory, quality tiers, adaptive resolution) and prove each one with benchmarks and screenshot comparison.",
   "license": "MIT",
@@ -18,14 +18,17 @@
     "src",
     "runtime",
     "skills",
+    "plugins",
     "llms.txt",
+    "gameoptimizer.schema.json",
     "AGENTS.md"
   ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/core.test.mjs test/optimizer.test.mjs test/godot.test.mjs"
+    "test": "node test/run.mjs",
+    "version": "node scripts/sync-version.mjs && git add server.json plugins/gameoptimizer/.claude-plugin/plugin.json gemini-extension.json"
   },
   "repository": {
     "type": "git",

@@ -2,7 +2,7 @@
 // is really in the tree. This is how worlds that are built from code, and games that only exist as a pack, get the
 // same findings as a scene file does.
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
-import { join, resolve, dirname } from "node:path";
+import { join, resolve, dirname, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { OptimizerError, findProjectRoot } from "./project.mjs";
@@ -16,6 +16,7 @@ export async function census(options = {}) {
   const godot = findGodot(options.godot);
   const args = [];
   let stateDir;
+  let scene = options.scene ? String(options.scene) : null;
   if (options.pack) {
     const pack = resolve(options.pack);
     if (!existsSync(pack)) throw new OptimizerError(`Pack not found: ${pack}`, "Pass the .pck of the exported game as `pack`.");
@@ -25,6 +26,13 @@ export async function census(options = {}) {
     const root = findProjectRoot(options.project ?? ".");
     args.push("--path", root);
     stateDir = join(root, ".gameoptimizer");
+    if (scene) {
+      // An absolute path (what a file listing gives) or a path relative to the project, as bench takes it.
+      const project = new Project(root);
+      const rel = project.rel(scene);
+      if (rel.startsWith("..") || isAbsolute(rel) || !project.exists(rel)) throw new OptimizerError(`Scene not found in the project: ${scene}`, `Pass a scene inside ${root}, as res://path.tscn or a path relative to the project.`);
+      scene = `res://${rel}`;
+    }
     // A project that was never opened has no imported assets: its scenes cannot load yet.
     if (options.reimport || !existsSync(join(root, ".godot", "imported"))) await importProject(new Project(root), godot);
   }
@@ -36,7 +44,10 @@ export async function census(options = {}) {
   if (options.renderer) args.push("--rendering-method", options.renderer);
   if (options.resolution) args.push("--resolution", options.resolution);
   args.push("-s", CENSUS_SCRIPT, "--", `--go-census=${out}`, `--go-seconds=${options.seconds ?? 20}`, `--go-frames=${options.frames ?? 120}`);
-  if (options.scene) args.push(`--go-scene=${options.scene.startsWith("res://") ? options.scene : "res://" + options.scene}`);
+  // In a pack only res:// paths mean anything.
+  if (scene) args.push(`--go-scene=${scene.startsWith("res://") ? scene : "res://" + scene.replace(/\\/g, "/").replace(/^\/+/, "")}`);
+  // On Godot 4.3 the census cannot ask the engine for the method, and OS.get_cmdline_args() has no --rendering-method.
+  if (options.renderer) args.push(`--go-renderer=${options.renderer}`);
   const [cmd, full] = wrapDisplay(godot, args, options.headless);
   const r = await runProcess(cmd, full, { timeoutMs: options.timeoutMs ?? Math.max(300_000, (options.seconds ?? 20) * 4000) });
   if (!existsSync(out)) {
@@ -126,7 +137,8 @@ export function analyzeCensus(c) {
       category: "memory",
       title: `${Math.round(T.uncompressed_large_mb)} MB of textures in use are not GPU-compressed (${T.uncompressed_large} textures)`,
       detail: `Uncompressed textures take 4 bytes per pixel in VRAM; block compression takes 0.5 to 1. ${runtime >= 16 ? `${Math.round(runtime)} MB of that is made at run time (ImageTexture.create_from_image): those are never compressed, and Image.compress does not exist in an exported game. Bake them: write the image once, compress it with the editor binary and load the compressed file, or ship them as imported textures. ` : ""}Imported textures: set VRAM compression and mipmaps (fix textures). When VRAM runs out the driver starts paging and single frames take a second.`,
-      evidence: (T.largest ?? []).filter((x) => !x.compressed).slice(0, 8).map((x) => ({ texture: x.path, size: x.size.join("x"), mb: x.mb })),
+      // Format -1: the census could not tell (it is not counted as uncompressed either).
+      evidence: (T.largest ?? []).filter((x) => !x.compressed && x.format !== -1).slice(0, 8).map((x) => ({ texture: x.path, size: x.size.join("x"), mb: x.mb })),
       metric: { uncompressed_mb: T.uncompressed_large_mb, made_at_run_time_mb: runtime, textures_mb: T.mb },
       fix: runtime < T.uncompressed_large_mb * 0.7 ? { fix: "textures" } : null,
       risk: "reimport",
@@ -142,7 +154,7 @@ export function analyzeCensus(c) {
   const big = (c.viewports ?? []).filter((v) => v.size[0] * v.size[1] >= 1024 * 1024 && v.update_mode >= 3);
   if (big.length >= 2) add({ id: "live/subviewports-always-updating", severity: "medium", category: "viewports", title: `${big.length} large SubViewports render every frame`, detail: "Each one is another render of its scene. Set render_target_update_mode to UPDATE_ONCE or UPDATE_WHEN_VISIBLE, lower the size, or update them at a lower rate.", evidence: big.slice(0, 6).map((v) => ({ path: v.path, size: v.size.join("x"), made_by: v.made_by || undefined })), fix: null, risk: "code" });
   if ((c.canvas_items ?? 0) >= 50000) add({ id: "live/many-canvas-items", severity: c.canvas_items >= 200000 ? "high" : "medium", category: "ui", title: `${fmt(c.canvas_items)} canvas items`, detail: "A map or list drawn as one node per element costs CPU render time every frame it is visible and a long frame whenever it redraws. Draw it in one _draw() with batched calls, or render it once to a texture and redraw only when it changes.", metric: { canvas_items: c.canvas_items, controls: c.controls }, fix: null, risk: "code" });
-  if (c.extent && c.extent.farthest_from_origin > 8000) add({ id: "live/far-from-origin", severity: c.extent.farthest_from_origin > 20000 ? "high" : "medium", category: "precision", title: `Content up to ${fmt(c.extent.farthest_from_origin)} m from the origin`, detail: "32-bit floats lose accuracy with distance: from about 8 km positions, physics and turn rates start to round (a slow turn can round to exactly zero). Shift the origin with the player, or compute slow motions in doubles and write the result.", fix: null, risk: "code" });
+  if (c.extent && c.extent.farthest_from_origin > 8000) add({ id: "live/far-from-origin", severity: c.extent.farthest_from_origin > 20000 ? "high" : "medium", category: "precision", title: `Content up to ${fmt(c.extent.farthest_from_origin)} m from the origin`, detail: "32-bit floats lose accuracy with distance: from about 8 km positions, physics and turn rates start to round (a slow turn can round to exactly zero). Shift the origin with the player: the runtime kit's GOOrigin node does that (optimizer_fix origin adds one to a world scene after install; a world built from code adds GOOrigin.new() under its root itself). Or compute slow motions in doubles and write the result.", fix: null, risk: "code" });
   if ((c.physics?.trimesh_faces ?? 0) >= 500000) add({ id: "live/trimesh-colliders", severity: "medium", category: "physics", title: `${fmt(c.physics.trimesh_faces)} faces in trimesh colliders`, detail: "Concave shapes are the slowest to test. Keep them for terrain near the player; give far tiles no collider and props a box or a convex hull.", metric: c.physics.shapes, fix: null, risk: "code" });
   const order = { high: 0, medium: 1, low: 2, info: 3 };
   out.sort((a, b) => order[a.severity] - order[b.severity]);

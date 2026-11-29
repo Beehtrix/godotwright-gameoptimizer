@@ -16,7 +16,16 @@ signal applied(ranges: int, shadows: int, lights: int)
 
 const POLICY_PATH := "res://addons/gameoptimizer/world_policy.json"
 
-@export var enabled := true
+## Off: nothing is queued or changed. Switching it on again handles what is in the tree then.
+@export var enabled := true:
+	set(value):
+		var was_on := enabled
+		enabled = value
+		if not value:
+			_queue.clear()
+			_head = 0
+		elif not was_on and _started and is_inside_tree():
+			_scan()
 ## An object is not drawn where it is smaller than this many pixels (at 1080p, with the camera's field of view).
 @export var pixels := 6.0
 @export var min_range := 30.0
@@ -37,13 +46,20 @@ var _lights := 0
 var _seen := 0
 var _skipped := 0
 var _k := 703.0
+var _started := false
 
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	_load_policy()
 	get_tree().node_added.connect(_on_node_added)
-	# What is already there.
+	_started = true
+	if enabled:
+		_scan()
+
+
+## Queues what is already in the tree.
+func _scan() -> void:
 	var stack: Array[Node] = [get_tree().root]
 	while not stack.is_empty():
 		var node: Node = stack.pop_back()
@@ -65,7 +81,7 @@ func _load_policy() -> void:
 
 
 func _on_node_added(node: Node) -> void:
-	if node is GeometryInstance3D or node is Light3D:
+	if enabled and (node is GeometryInstance3D or node is Light3D):
 		_queue.append(node.get_instance_id())
 
 
@@ -104,16 +120,15 @@ func _process(_delta: float) -> void:
 		applied.emit(ranges, shadows, lights)
 
 
+## In the group go_keep, or the node or any node above it has the meta go_keep (however deep).
 func _kept(node: Node) -> bool:
 	if node.is_in_group(&"go_keep"):
 		return true
 	var at := node
-	var depth := 0
-	while at != null and depth < 6:
+	while at != null:
 		if at.has_meta(&"go_keep"):
 			return true
 		at = at.get_parent()
-		depth += 1
 	return false
 
 

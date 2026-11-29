@@ -2,12 +2,67 @@
 // Small things go into detail chunks with a short load radius; things large enough to be seen from far go into far
 // chunks with a long one, so the skyline stays while the detail streams.
 import { ResourceFile, makeSection } from "../godot/tscn.mjs";
-import { aabbRadius, unionAabb, xformAabb, invertTransform, mulTransform, num } from "../godot/variant.mjs";
+import { aabbRadius, unionAabb, xformAabb, invertTransform, mulTransform, num, refId, IDENTITY } from "../godot/variant.mjs";
 import { World } from "../world.mjs";
 import { autoCellSize, validateCellSize } from "../costmap.mjs";
 import { distanceForPixels } from "../analyze/world.mjs";
 
 const REF = /\b(ExtResource|SubResource)\("([^"]+)"\)/g;
+const NODE_PATH = /NodePath\("([^"]*)"\)/g;
+// File names Windows refuses, with any extension.
+const RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+const numOr = (v, d) => (typeof v === "number" ? v : d);
+/** A file name from a node path or a resource id: letters and digits of any script, the rest becomes "_". */
+const safeName = (s) => String(s).replace(/[^\p{L}\p{M}\p{N}_]/gu, "_") || "_";
+const depthOf = (path) => (path === "." ? 0 : path.split("/").length);
+
+/**
+ * The world model, plus what partition needs that the audit does not: the world transform of every node of the
+ * scene itself (the model emits no object for a plain Node3D, so a container has none), which nodes are hidden, and
+ * the properties of each mesh node that a stand-in must copy to look the same.
+ */
+class PartitionWorld extends World {
+  constructor(project) {
+    super(project);
+    this.nodeTransforms = new Map(); // node path in the top scene → world transform
+    this.hidden = new Set(); // node paths from the top scene that are not drawn: visible = false there or above
+  }
+  emitNode(objects, base, type, prop, hasProp, sc, path, t) {
+    const at = objects.length;
+    super.emitNode(objects, base, type, prop, hasProp, sc, path, t);
+    if (base.depth === 0) this.nodeTransforms.set(base.local, t);
+    const up = base.path.includes("/") ? base.path.slice(0, base.path.lastIndexOf("/")) : ".";
+    if (base.visible === false || (base.path !== "." && this.hidden.has(up))) this.hidden.add(base.path);
+    const o = objects[at];
+    if (!o || o.kind !== "mesh") return;
+    const ref = (k) => this.refKey(path, sc.file, prop(k));
+    const surfaces = [];
+    for (let i = 0; i < Math.max(8, o.surfaces); i++) surfaces.push(ref(`surface_material_override/${i}`));
+    o.look = { override: ref("material_override"), overlay: ref("material_overlay"), surfaces, castShadow: numOr(prop("cast_shadow"), 1), transparency: numOr(prop("transparency"), 0), layers: numOr(prop("layers"), 1) };
+  }
+}
+
+/**
+ * The lowest depth (segments below the root of the top scene) that a NodePath written on a node at depth `from`
+ * passes through. A %Name segment jumps to the owner's unique node: to `uniqueDepth`, or out of reach (-Infinity)
+ * when that owner is the top scene. An absolute path does not depend on where the node is (Infinity).
+ */
+function lowestDepth(from, raw, uniqueDepth) {
+  const names = raw.split(":")[0];
+  if (names.startsWith("/")) return Infinity;
+  let d = from;
+  let low = from;
+  for (const seg of names.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") d--;
+    else if (seg.startsWith("%")) {
+      if (uniqueDepth === null) return -Infinity;
+      d = uniqueDepth;
+    } else d++;
+    low = Math.min(low, d);
+  }
+  return low;
+}
 
 function refsIn(section) {
   const ext = new Set();
@@ -49,29 +104,73 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
   if (!project.exists("addons/gameoptimizer/go_streamer.gd") && !tx.writes.has("addons/gameoptimizer/go_streamer.gd")) {
     return { partitioned: 0, error: "The runtime kit is not installed. Run fix `install` first: the chunks are loaded by addons/gameoptimizer/go_streamer.gd." };
   }
-  const world = new World(project);
+  const world = new PartitionWorld(project);
   const flat = world.flatten(scene);
   const text = tx.writes.get(scene) ?? project.text(scene);
   const file = new ResourceFile(text);
   const { containers, children } = findContainers(file, minChildren, nodes);
   if (containers.length === 0) return { partitioned: 0, message: `No container to partition: no plain Node3D with ${minChildren} or more children in ${scene}.` };
-  // What refers to nodes by path: those nodes stay.
+  // What refers to nodes by path: those nodes stay. A NodePath that names a child in any of its segments (a unique
+  // name too: %Name) keeps that child.
   const pinned = new Set();
   for (const c of file.connections) for (const k of ["from", "to"]) pinned.add(String(c.attrs[k] ?? ""));
-  const nodePaths = [...text.matchAll(/NodePath\("([^"]*)"\)/g)].map((m) => m[1].split(":")[0]);
+  const referencedNames = new Set();
+  for (const m of text.matchAll(NODE_PATH)) for (const seg of m[1].split(":")[0].split("/")) referencedNames.add(seg.replace(/^%/, ""));
   const isPinned = (path) => {
-    const name = path.slice(path.lastIndexOf("/") + 1);
     for (const p of pinned) if (p === path || p.startsWith(path + "/")) return true;
-    for (const p of nodePaths) if (p === path || p.endsWith("/" + name) || p === name || p.includes("/" + name + "/")) return true;
+    return referencedNames.has(path.slice(path.lastIndexOf("/") + 1));
+  };
+  // A node that a scene file instances, when it is a text scene the model can read.
+  const instanceOf = (s) => {
+    const id = refId(s.attrs.instance);
+    const ext = id === null ? null : file.ext.get(id);
+    const target = ext ? project.resolveExt(ext.attrs, scene) : null;
+    return target && /\.tscn$/i.test(target) ? target : null;
+  };
+  // How many levels above its root the NodePaths inside an instanced scene reach (0: they stay inside it).
+  const climbs = new Map();
+  const climbOf = (target, stack = new Set()) => {
+    if (climbs.has(target)) return climbs.get(target);
+    const sc = stack.has(target) || stack.size > 24 ? null : world.scene(target);
+    let up = 0;
+    if (sc) {
+      stack.add(target);
+      for (const node of sc.nodes.list) {
+        const at = depthOf(node.path);
+        for (const p of node.section.props) for (const m of p.raw.matchAll(NODE_PATH)) up = Math.max(up, -lowestDepth(at, m[1], 0));
+        if (node.instance && /\.tscn$/i.test(node.instance)) up = Math.max(up, climbOf(node.instance, stack) - at);
+      }
+      stack.delete(target);
+      climbs.set(target, up);
+    }
+    return up;
+  };
+  /**
+   * Whether a container child has to stay for what it refers to. In a chunk its nodes are owned by the chunk's root
+   * and sit one level deeper (under the chunk node), and node_paths exports are resolved when the chunk is
+   * instantiated, before it is in the tree. So a unique name in it (%Name is looked up in the owner) and a NodePath
+   * of it that leaves it would no longer resolve.
+   */
+  const mustStay = (ch) => {
+    const depth = depthOf(ch.path);
+    const stack = [ch];
+    while (stack.length) {
+      const n = stack.pop();
+      const s = n.section;
+      if (s.get("unique_name_in_owner") === true) return true;
+      const at = depthOf(n.path);
+      // A node of this scene is owned by its root, so %Name from it means a unique node of the whole scene. A section
+      // without type or instance edits a node inside an instance, which that instance owns.
+      const ownedHere = s.attrs.type !== undefined || s.attrs.instance !== undefined;
+      for (const p of s.props) for (const m of p.raw.matchAll(NODE_PATH)) if (lowestDepth(at, m[1], ownedHere ? null : depth) < depth) return true;
+      const target = instanceOf(s);
+      if (target && at - climbOf(target) < depth) return true;
+      stack.push(...(children.get(n.path) ?? []));
+    }
     return false;
   };
   // Objects by the node path they belong to.
   const boundsOf = new Map(); // top-scene path of a container child → world box
-  const containerSet = new Map(containers.map((c) => [c.path, c]));
-  const worldT = new Map();
-  for (const o of flat.objects) {
-    if (o.depth === 0 && containerSet.has(o.local)) worldT.set(o.local, o.transform);
-  }
   for (const o of flat.objects) {
     if (!o.aabb) continue;
     if (o.kind !== "mesh" && o.kind !== "multimesh" && o.kind !== "light" && o.kind !== "particles" && o.kind !== "csg") continue;
@@ -95,9 +194,46 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
   const sharedWritten = new Map(); // sub id → res path of the extracted .tres
   let totalChunks = 0;
   let totalMoved = 0;
+  /** Writes a file this fix makes. Two contents for one path would lose one of them, so that is refused. */
+  const put = (path, content) => {
+    const before = tx.writes.get(project.rel(path));
+    if (before !== undefined && before !== content) throw new Error(`partition: two different files would be written to ${path}`);
+    tx.write(path, content);
+  };
+  /**
+   * An [ext_resource] header of `owner` (a res-relative path) for a file this fix writes in another folder. Godot reads
+   * a path without a scheme that is not absolute from the folder of the file that names it (ResourceLoaderText), so a
+   * relative path is written as the res:// path it means there; type, uid and id stay as they are.
+   */
+  const extHeader = (sec, owner) => {
+    const p = sec.attrs.path;
+    // String::is_absolute_path: starts with / or \, or holds :/ or :\ (a scheme or a drive letter).
+    if (typeof p !== "string" || !p || /^[/\\]|:[/\\]/.test(p)) return sec.header();
+    const at = project.resolvePath(p, owner);
+    if (at === ".." || at.startsWith("../")) return sec.header(); // outside the project: no res:// path names it
+    return makeSection("ext_resource", { ...sec.attrs, path: `res://${at}` }).header();
+  };
+  // Names are compared in lower case: a case-insensitive file system (Windows, macOS) folds "Rock" and "rock" into
+  // one file. What an earlier partition left in the chunk folder counts too.
+  const onDisk = new Map();
+  for (const f of project.files) if (f.toLowerCase().startsWith(chunkRoot.toLowerCase() + "/")) onDisk.set(f.toLowerCase(), f);
+  const sharedNames = new Set();
+  /** The shared-folder path for a resource: `name`.tres, or name_2, name_3... when that file holds something else. */
+  const sharedPath = (name, content) => {
+    for (let k = 1; ; k++) {
+      const n = k === 1 ? name : `${name}_${k}`;
+      if (sharedNames.has(n.toLowerCase()) || RESERVED.test(n)) continue;
+      const path = `${chunkRoot}/shared/${n}.tres`;
+      const there = onDisk.get(path.toLowerCase());
+      if (there !== undefined && (there !== path || project.text(there) !== content)) continue;
+      sharedNames.add(n.toLowerCase());
+      return path;
+    }
+  };
 
-  // A sub-resource that more than one chunk uses becomes a file of its own, so the chunks share one copy (and the
-  // renderer can still batch across chunks). One that a single chunk uses is written into that chunk.
+  // A sub-resource that more than one chunk uses (or a chunk and the world scene, see below) becomes a file of its
+  // own, so they share one copy (and the renderer can still batch across chunks). One that a single chunk uses is
+  // written into that chunk.
   const useCount = new Map();
   const closure = (ids) => {
     const out = new Set();
@@ -113,11 +249,12 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
   };
   const isShared = (id) => (useCount.get(id) ?? 0) > 1;
   const subOrder = new Map([...file.sub.keys()].map((id, i) => [id, i]));
+  const extracting = new Set();
   const extractShared = (id) => {
     if (sharedWritten.has(id)) return sharedWritten.get(id);
+    if (extracting.has(id)) throw new Error(`partition: sub-resource ${id} of ${scene} refers to itself`);
+    extracting.add(id);
     const sub = file.sub.get(id);
-    const path = `${chunkRoot}/shared/${id.replace(/[^A-Za-z0-9_]/g, "_")}.tres`;
-    sharedWritten.set(id, path);
     const deps = [...closure(refsIn(sub).sub)].sort((x, y) => subOrder.get(x) - subOrder.get(y));
     const extLines = [];
     const exts = new Set(refsIn(sub).ext);
@@ -133,28 +270,28 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
         for (const e of refsIn(file.sub.get(d)).ext) exts.add(e);
       }
     }
-    for (const e of exts) if (file.ext.get(e)) extLines.push(file.ext.get(e).header());
+    for (const e of exts) if (file.ext.get(e)) extLines.push(extHeader(file.ext.get(e), scene));
     const swap = (t) => t.replace(/SubResource\("([^"]+)"\)/g, (m, sid) => (swapId.has(sid) ? `ExtResource("${swapId.get(sid)}")` : m));
     const lines = [`[gd_resource type="${sub.attrs.type}" load_steps=${inline.length + extLines.length + 1} format=3]`, ""];
     if (extLines.length) lines.push(...extLines, "");
     for (const x of inline) lines.push(x.header(), ...x.props.map((p) => swap(`${p.key} = ${p.raw}`)), "");
     lines.push("[resource]", ...sub.props.map((p) => swap(`${p.key} = ${p.raw}`)), "");
-    tx.write(path, lines.join("\n"));
+    const content = lines.join("\n");
+    const path = sharedPath(safeName(id), content);
+    sharedWritten.set(id, path);
+    extracting.delete(id);
+    put(path, content);
     return path;
   };
   const plans = []; // per container: cells with their sections, built first so use counts are known
   // A resource of another scene file (a mesh inside house.tscn) is copied to the shared folder for the stand-ins.
   const foreign = new Map();
-  const foreignFiles = new Map();
+  const foreignFile = (scenePath) => world.scene(scenePath)?.file ?? null;
   const extractForeign = (scenePath, id) => {
     const key = `${scenePath}::${id}`;
     if (foreign.has(key)) return foreign.get(key);
-    if (!foreignFiles.has(scenePath)) foreignFiles.set(scenePath, world.scene(scenePath)?.file ?? null);
-    const f = foreignFiles.get(scenePath);
-    const sub = f?.sub.get(id);
-    if (!sub) return null;
-    const out = { path: `${chunkRoot}/shared/${scenePath.slice(scenePath.lastIndexOf("/") + 1).replace(/\.tscn$/, "")}__${id.replace(/[^A-Za-z0-9_]/g, "_")}.tres`, type: String(sub.attrs.type) };
-    foreign.set(key, out);
+    const f = foreignFile(scenePath);
+    const sub = f.sub.get(id);
     const deps = [];
     const seen = new Set([id]);
     const exts = new Set(refsIn(sub).ext);
@@ -169,27 +306,54 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
     };
     visit(sub);
     const lines = [`[gd_resource type="${sub.attrs.type}" load_steps=${deps.length + exts.size + 1} format=3]`, ""];
-    for (const e of exts) if (f.ext.get(e)) lines.push(f.ext.get(e).header());
+    for (const e of exts) if (f.ext.get(e)) lines.push(extHeader(f.ext.get(e), scenePath));
     if (exts.size) lines.push("");
     for (const x of deps) lines.push(x.header(), ...x.props.map((p) => `${p.key} = ${p.raw}`), "");
     lines.push("[resource]", ...sub.props.map((p) => `${p.key} = ${p.raw}`), "");
-    tx.write(out.path, lines.join("\n"));
-    return out;
+    const content = lines.join("\n");
+    // Named after the scene file, so two scenes named house.tscn in different folders get two files.
+    const sceneName = safeName(scenePath.slice(scenePath.lastIndexOf("/") + 1).replace(/\.tscn$/i, ""));
+    const path = sharedPath(`${sceneName}__${safeName(id)}`, content);
+    foreign.set(key, path);
+    put(path, content);
+    return path;
   };
-  const proxyRefs = new Set(); // sub-resource ids of the world scene that stand-ins use: always shared
-  /** Where a stand-in finds a mesh or material: {path, type}, or null when it cannot be referenced from outside. */
+  /**
+   * Where a stand-in finds a mesh or material: {path, type}, {world: sub id, type} or {foreign: [scene, sub id],
+   * type}, or null when it cannot be referenced from outside. Nothing is written until a stand-in is.
+   */
   const resourceRef = (key, fallbackType) => {
     if (!key) return null;
     const at = key.indexOf("::");
     if (at < 0) return key.includes("#") ? null : { path: key, type: fallbackType };
     const scenePath = key.slice(0, at);
     const id = key.slice(at + 2);
-    if (scenePath === scene) {
-      if (!file.sub.get(id)) return null;
-      proxyRefs.add(id);
-      return { world: id, type: String(file.sub.get(id).attrs.type) };
+    const sub = (scenePath === scene ? file : foreignFile(scenePath))?.sub.get(id);
+    if (!sub) return null;
+    return scenePath === scene ? { world: id, type: String(sub.attrs.type) } : { foreign: [scenePath, id], type: String(sub.attrs.type) };
+  };
+  /**
+   * What a stand-in draws for a mesh: the mesh with the node's material, overlay, shadow mode, transparency and
+   * layers. Null when a MultiMesh cannot look the same (it has one material_override for every surface, no
+   * per-surface overrides).
+   */
+  const standInLook = (o) => {
+    if (o.kind !== "mesh" || o.skinned || o.modelPath || !o.look) return null;
+    const mesh = resourceRef(o.meshKey, "Mesh");
+    if (!mesh) return null;
+    const look = o.look;
+    let key = look.override;
+    if (!key) {
+      const set = look.surfaces.filter(Boolean);
+      if (set.length) {
+        if (set.length !== o.surfaces || look.surfaces.slice(0, o.surfaces).some((k) => k !== set[0])) return null;
+        key = set[0];
+      }
     }
-    return extractForeign(scenePath, id);
+    const material = key ? resourceRef(key, "Material") : null;
+    const overlay = look.overlay ? resourceRef(look.overlay, "Material") : null;
+    if ((key && !material) || (look.overlay && !overlay)) return null;
+    return { mesh, material, overlay, castShadow: look.castShadow, transparency: look.transparency, layers: look.layers };
   };
 
   // The drawn objects of every container child.
@@ -216,16 +380,21 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
     const bySize = distanceForPixels(r, pixels);
     return o.visEnd > 0 ? Math.min(bySize, o.visEnd + r) : bySize;
   };
-  // Pass 1: assign every movable child to a cell and a layer.
-  for (const c of containers) {
-    const inv = invertTransform(worldT.get(c.path) ?? [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+  // Pass 1: assign every movable child to a cell and a layer. Inner containers first: a container that is streamed
+  // inside another one keeps the child of the outer container that holds it in the world scene, so its nodes are
+  // in its own chunks only.
+  const streamed = new Set();
+  const holdsStreamed = (path) => streamed.has(path) || [...streamed].some((p) => p.startsWith(path + "/"));
+  const proxyRefs = new Set(); // sub-resource ids of the world scene that stand-ins use: always shared
+  for (const c of [...containers].sort((a, b) => depthOf(b.path) - depthOf(a.path))) {
+    const inv = invertTransform(world.nodeTransforms.get(c.path) ?? IDENTITY);
     const cells = new Map();
     let moved = 0;
     let kept = 0;
     for (const ch of c.children) {
       const s = ch.section;
       const wb = boundsOf.get(ch.path);
-      if (!wb || isPinned(ch.path) || containerSet.has(ch.path) || s.attrs.owner !== undefined || (!s.attrs.type && !s.attrs.instance)) {
+      if (!wb || s.attrs.owner !== undefined || (!s.attrs.type && !s.attrs.instance) || isPinned(ch.path) || holdsStreamed(ch.path) || mustStay(ch)) {
         kept++;
         continue;
       }
@@ -244,15 +413,14 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
       if (proxies && far && farParts.length > 0 && lit <= nearRadius) {
         standIn = [];
         for (const o of farParts) {
-          const mesh = o.kind === "mesh" && !o.skinned && !o.modelPath ? resourceRef(o.meshKey, "Mesh") : null;
-          const material = o.materialKey && mesh ? resourceRef(o.materialKey, "Material") : null;
-          // A material that comes from the mesh itself needs no override.
-          const meshOwnsMaterial = o.materialKey && o.primitive && !s.has("material_override");
-          if (!mesh || (o.materialKey && !material && !meshOwnsMaterial)) {
+          // A hidden mesh is not drawn, so its stand-in draws nothing either.
+          if (world.hidden.has(o.path)) continue;
+          const look = standInLook(o);
+          if (!look) {
             standIn = null;
             break;
           }
-          standIn.push({ o, mesh, material: meshOwnsMaterial ? null : material });
+          standIn.push({ o, ...look });
         }
       }
       const layer = far && seenFrom > nearRadius && !standIn ? "far" : "near";
@@ -263,8 +431,8 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
       e.aabb = unionAabb(e.aabb, lb);
       e.maxSeen = Math.max(e.maxSeen, seenFrom);
       for (const part of standIn ?? []) {
-        const gk = `${JSON.stringify(part.mesh)}|${JSON.stringify(part.material)}|${part.o.castShadow ? 1 : 0}`;
-        if (!e.standIns.has(gk)) e.standIns.set(gk, { mesh: part.mesh, material: part.material, castShadow: part.o.castShadow, items: [], seen: 0, radius: 0 });
+        const gk = [part.mesh, part.material, part.overlay, part.castShadow, part.transparency, part.layers].map((x) => JSON.stringify(x)).join("|");
+        if (!e.standIns.has(gk)) e.standIns.set(gk, { mesh: part.mesh, material: part.material, overlay: part.overlay, castShadow: part.castShadow, transparency: part.transparency, layers: part.layers, items: [], seen: 0, radius: 0 });
         const g = e.standIns.get(gk);
         g.items.push(mulTransform(inv, part.o.transform));
         g.seen = Math.max(g.seen, seenFromOf(part.o));
@@ -272,7 +440,8 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
       }
       moved++;
     }
-    if (moved < minChildren) continue;
+    if (moved === 0 || moved < minChildren) continue;
+    streamed.add(c.path);
     for (const e of cells.values()) {
       e.nodes = [];
       e.ext = new Set();
@@ -290,14 +459,56 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
       }
       e.subs = closure(direct);
       for (const id of e.subs) useCount.set(id, (useCount.get(id) ?? 0) + 1);
+      for (const g of e.standIns.values()) for (const r of [g.mesh, g.material, g.overlay]) if (r?.world) proxyRefs.add(r.world);
     }
     plans.push({ c, cells, moved, kept });
   }
+  plans.sort((a, b) => containers.indexOf(a.c) - containers.indexOf(b.c));
   for (const id of closure(proxyRefs)) useCount.set(id, (useCount.get(id) ?? 0) + 2);
+  // What stays in the world scene counts as one more user. A sub-resource that the world and a chunk both use is one
+  // object while they are one scene (SceneState::instantiate hands every node the same Ref), so it goes to the shared
+  // folder and the world loads that file too, instead of keeping a copy of its own. One with resource_local_to_scene
+  // is duplicated for every scene that is instantiated anyway: the world adds no use for it, only for what it holds.
+  const movedSections = new Set(plans.flatMap((p) => [...p.cells.values()].flatMap((e) => e.nodes.map((n) => n.section))));
+  const worldDirect = new Set();
+  for (const s of file.sections) {
+    if (s.tag === "ext_resource" || s.tag === "sub_resource" || movedSections.has(s)) continue;
+    for (const x of refsIn(s).sub) worldDirect.add(x);
+  }
+  const worldSubs = closure(worldDirect);
+  for (const id of worldSubs) if (file.sub.get(id).get("resource_local_to_scene") !== true) useCount.set(id, (useCount.get(id) ?? 0) + 1);
   let standInScenes = 0;
+  // One folder and manifest per container. Names that come out the same ("Trees 1" and "Trees_1", or two names in a
+  // script other than Latin), also on a case-insensitive file system, get _2, _3...; a container whose name needs no
+  // change keeps it. A folder or manifest already on disk is taken unless it is this container's own.
+  const folderNames = new Set(["shared"]);
+  const folderOf = new Map();
+  const folderFree = (name, c) => {
+    if (folderNames.has(name.toLowerCase()) || RESERVED.test(name)) return false;
+    const manifest = `${chunkRoot}/${name}.gostream.json`;
+    if (onDisk.get(manifest.toLowerCase()) === manifest) {
+      try {
+        const m = JSON.parse(project.text(manifest));
+        return m.container === c.path && m.source_scene === `res://${scene}`;
+      } catch {
+        return false;
+      }
+    }
+    const folder = `${chunkRoot}/${name}/`.toLowerCase();
+    return !onDisk.has(manifest.toLowerCase()) && ![...onDisk.keys()].some((f) => f.startsWith(folder));
+  };
+  const plain = (c) => safeName(c.path) === c.path;
+  for (const { c } of [...plans].sort((a, b) => Number(plain(b.c)) - Number(plain(a.c)))) {
+    const name = safeName(c.path);
+    let k = 1;
+    while (!folderFree(k === 1 ? name : `${name}_${k}`, c)) k++;
+    folderOf.set(c, k === 1 ? name : `${name}_${k}`);
+    folderNames.add(folderOf.get(c).toLowerCase());
+  }
+  const editables = file.sections.filter((s) => s.tag === "editable");
   // Pass 2: write the chunk scenes and the manifests.
   for (const { c, cells, moved, kept } of plans) {
-    const safe = c.path.replace(/[^A-Za-z0-9_]/g, "_");
+    const safe = folderOf.get(c);
     const chunks = [];
     const prefix = c.path + "/";
     for (const e of cells.values()) {
@@ -319,7 +530,7 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
       }
       // A shared resource's own dependencies live in its file, not here.
       const inlineIds = new Set(inline.map((x) => String(x.attrs.id)));
-      for (const x of exts) if (file.ext.get(x)) extLines.push(file.ext.get(x).header());
+      for (const x of exts) if (file.ext.get(x)) extLines.push(extHeader(file.ext.get(x), scene));
       const swap = (t) => t.replace(/SubResource\("([^"]+)"\)/g, (m, sid) => (swapId.has(sid) ? `ExtResource("${swapId.get(sid)}")` : m));
       const lines = [`[gd_scene load_steps=${extLines.length + inline.length + 1} format=3]`, ""];
       if (extLines.length) lines.push(...extLines, "");
@@ -338,7 +549,15 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
         if (s.props.length) lines.push(swap(s.props.map((p) => `${p.key} = ${p.raw}`).join("\n")));
         lines.push("");
       }
-      tx.write(path, lines.join("\n"));
+      // Editable children of an instance that moves ([editable path=...]) are marked in the chunk, relative to its
+      // root: Godot applies the mark by path when it instantiates the scene and keeps the overrides when it saves.
+      for (const s of editables) {
+        const at = String(s.attrs.path ?? "");
+        if (!e.items.some((ch) => at === ch.path || at.startsWith(ch.path + "/"))) continue;
+        removeSections.add(s);
+        lines.push(`[editable path=${JSON.stringify(at.slice(prefix.length))}]`, "");
+      }
+      put(path, lines.join("\n"));
       const entry = { id: `${safe}/${id}`, scene: `res://${path}`, center: [(e.aabb[0] + e.aabb[3]) / 2, (e.aabb[1] + e.aabb[4]) / 2, (e.aabb[2] + e.aabb[5]) / 2].map(round), aabb: e.aabb.map(round), cost: e.nodes.length };
       if (e.layer === "far") {
         const fr = farRadius ?? Math.min(4000, Math.max(nearRadius * 1.5, Math.round(e.maxSeen)));
@@ -351,7 +570,7 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
         const ext = new Map(); // res path → id
         const extLines2 = [];
         const refOf = (r) => {
-          const path = r.world ? extractShared(r.world) : r.path;
+          const path = r.world ? extractShared(r.world) : r.foreign ? extractForeign(...r.foreign) : r.path;
           if (!ext.has(path)) {
             ext.set(path, `r_${ext.size + 1}`);
             extLines2.push(`[ext_resource type="${r.type}" path="res://${path}" id="${ext.get(path)}"]`);
@@ -374,12 +593,15 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
           subs.push(`[sub_resource type="MultiMesh" id="mm_${k}"]`, "transform_format = 1", `instance_count = ${g.items.length}`, `mesh = ${refOf(g.mesh)}`, `buffer = PackedFloat32Array(${buf.map(num).join(", ")})`, "");
           nodes2.push(`[node name="StandIn${k}" type="MultiMeshInstance3D" parent="."]`, `transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, ${origin.map(num).join(", ")})`, `multimesh = SubResource("mm_${k}")`);
           if (g.material) nodes2.push(`material_override = ${refOf(g.material)}`);
-          if (!g.castShadow) nodes2.push("cast_shadow = 0");
+          if (g.overlay) nodes2.push(`material_overlay = ${refOf(g.overlay)}`);
+          if (g.castShadow !== 1) nodes2.push(`cast_shadow = ${num(g.castShadow)}`);
+          if (g.transparency !== 0) nodes2.push(`transparency = ${num(g.transparency)}`);
+          if (g.layers !== 1) nodes2.push(`layers = ${num(g.layers)}`);
           if (g.seen < 3600) nodes2.push(`visibility_range_end = ${num(Math.round(g.seen + reach))}`, `visibility_range_end_margin = ${num(Math.max(2, Math.round(g.seen * 0.08)))}`);
           nodes2.push("");
         }
         const proxyPath = `${chunkRoot}/${safe}/${id}_standin.tscn`;
-        tx.write(proxyPath, [`[gd_scene load_steps=${extLines2.length + k + 1} format=3]`, "", ...extLines2, "", ...subs, `[node name="${id}_standin" type="Node3D"]`, "", ...nodes2].join("\n"));
+        put(proxyPath, [`[gd_scene load_steps=${extLines2.length + k + 1} format=3]`, "", ...extLines2, "", ...subs, `[node name="${id}_standin" type="Node3D"]`, "", ...nodes2].join("\n"));
         entry.lod_scene = `res://${proxyPath}`;
         entry.lod_radius = round(Math.min(4000, e.standInSeen + cell));
         standInScenes++;
@@ -387,7 +609,7 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
       chunks.push(entry);
     }
     const manifestPath = `${chunkRoot}/${safe}.gostream.json`;
-    tx.write(manifestPath, JSON.stringify({ version: 1, cell_size: cell, load_radius: round(nearRadius), unload_radius: round(nearRadius + cell * 0.75), source_scene: `res://${scene}`, container: c.path, chunks }, null, 1) + "\n");
+    put(manifestPath, JSON.stringify({ version: 1, cell_size: cell, load_radius: round(nearRadius), unload_radius: round(nearRadius + cell * 0.75), source_scene: `res://${scene}`, container: c.path, chunks }, null, 1) + "\n");
     // The container becomes the streamer, in place: same name, same transform, same remaining children.
     let extId = [...file.ext.entries()].find(([, s]) => s.attrs.path === streamerScript)?.[0];
     if (!extId) {
@@ -400,9 +622,30 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
     totalMoved += moved;
     report.push({ container: c.path, moved, kept, chunks: chunks.length, far_chunks: chunks.filter((x) => x.layer === "far").length, far_radius_max: Math.max(0, ...chunks.map((x) => x.load_radius ?? 0)), manifest: manifestPath });
   }
-  if (totalMoved === 0) return { partitioned: 0, message: "Nothing could be moved: the container children are referenced by connections or NodePaths." };
+  if (totalMoved === 0) return { partitioned: 0, message: "Nothing could be moved: too few container children can leave the world scene. Children stay when a connection or a NodePath refers to them, when they hold a node with a unique name (%Name) or a NodePath that points out of them, or when they hold a streamed container." };
   // Drop the moved nodes, then resources nothing refers to any more.
   file.sections = file.sections.filter((s) => !removeSections.has(s));
+  // The world refers to what went to the shared folder by that file (ResourceLoader caches by path, so the world, its
+  // chunks and their stand-ins hold one object); its own copy is then unused and dropped below.
+  const toShared = (id) => worldSubs.has(id) && sharedWritten.has(id);
+  const worldExt = new Map(); // sub id → id of the world's ext_resource for its shared file
+  const toExt = (t) =>
+    t.replace(/SubResource\("([^"]+)"\)/g, (m, sid) => {
+      if (!toShared(sid)) return m;
+      if (!worldExt.has(sid)) {
+        const nid = file.newExtId("sh");
+        file.addResourceSection(makeSection("ext_resource", { type: String(file.sub.get(sid).attrs.type), path: `res://${sharedWritten.get(sid)}`, id: nid }));
+        worldExt.set(sid, nid);
+      }
+      return `ExtResource("${worldExt.get(sid)}")`;
+    });
+  for (const s of [...file.sections]) {
+    if (s.tag === "ext_resource" || (s.tag === "sub_resource" && toShared(String(s.attrs.id)))) continue;
+    for (const p of s.props) {
+      const t = toExt(p.raw);
+      if (t !== p.raw) s.set(p.key, t);
+    }
+  }
   for (let pass = 0; pass < 6; pass++) {
     const used = { ext: new Set(), sub: new Set() };
     for (const s of file.sections) {

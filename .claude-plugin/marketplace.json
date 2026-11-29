@@ -1,0 +1,15 @@
+{
+  "name": "godotwright-gameoptimizer",
+  "description": "Godotwright Game Optimizer: make Godot 4 games run faster, measured, from Claude Code.",
+  "owner": {
+    "name": "laaielichter",
+    "url": "https://github.com/laaielichter"
+  },
+  "plugins": [
+    {
+      "name": "gameoptimizer",
+      "source": "./plugins/gameoptimizer",
+      "description": "Performance for Godot 4 games: an audit from the project files, a cost map of the open world, reversible fixes (streaming, instancing, visibility ranges, texture and audio memory, quality tiers) and benchmarks with screenshot comparison that decide which fixes stay."
+    }
+  ]
+}

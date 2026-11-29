@@ -93,6 +93,7 @@ function value(p) {
     if (word === "false") return false;
     if (word === "null" || word === "nil") return null;
     if (word === "inf") return Infinity;
+    if (word === "inf_neg") return -Infinity; // what Godot 4 writes for -INF (VariantWriter, use_compat)
     if (word === "nan") return NaN;
     return { $: word, args: [] };
   }
@@ -126,7 +127,8 @@ export const refId = (v) => (v && (v.$ === "ExtResource" || v.$ === "SubResource
 // ---- writing -------------------------------------------------------------------------------------------------
 
 export function num(n) {
-  if (!Number.isFinite(n)) return n > 0 ? "inf" : n < 0 ? "-inf" : "nan";
+  // -INF as inf_neg: every Godot 4 reads it, while 4.3 cannot parse "-inf" (variant_parser.cpp).
+  if (!Number.isFinite(n)) return n > 0 ? "inf" : n < 0 ? "inf_neg" : "nan";
   if (Number.isInteger(n)) return String(n);
   const s = Number(n.toPrecision(7)).toString();
   return s;

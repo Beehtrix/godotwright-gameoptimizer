@@ -1,10 +1,11 @@
 // Writes a heavy open-world demo project: a 2 km map with forests, villages, street lights and rocks, built the way
 // worlds usually start out (one big scene, a node per object, uncompressed textures). It is the project the tests
 // and the benchmarks in the README run on, and a place to try the optimizer without risking a real game.
-import { mkdirSync, writeFileSync, existsSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, rmSync, rmdirSync } from "node:fs";
+import { join, dirname, resolve, relative, isAbsolute } from "node:path";
 import { encodePng } from "./png.mjs";
 import { num } from "./godot/variant.mjs";
+import { OptimizerError } from "./project.mjs";
 
 function rng(seed) {
   let s = seed >>> 0;
@@ -83,8 +84,62 @@ process/size_limit=0
 detect_3d/compress_to=1
 `;
 
+/**
+ * Before a forced write over an earlier project: removes what earlier runs left that the new demo does not write
+ * again, so it starts clean. The files the journal says a fix created (the runtime kit, chunk scenes, manifests,
+ * stand-ins) and the folders it made, the optimizer's state (.gameoptimizer: journal, routes, reports, which belong
+ * to the old world), the partition output of the demo's world scene, and the world-builder script of a procedural
+ * demo when this one is a scene. Nothing outside `dir` is touched.
+ */
+function clearEarlierRuns(dir, procedural) {
+  const root = resolve(dir);
+  const inside = (p) => {
+    const abs = resolve(root, String(p));
+    const back = relative(root, abs);
+    return back && !back.startsWith("..") && !isAbsolute(back) ? abs : null;
+  };
+  const journal = join(root, ".gameoptimizer", "journal");
+  let entries = [];
+  try {
+    entries = readdirSync(journal);
+  } catch {
+    /* no journal */
+  }
+  const folders = [];
+  for (const name of entries) {
+    let e;
+    try {
+      e = JSON.parse(readFileSync(join(journal, name, "entry.json"), "utf8"));
+    } catch {
+      continue;
+    }
+    for (const p of Array.isArray(e.created) ? e.created : []) {
+      const abs = inside(p);
+      try {
+        if (abs) rmSync(abs, { force: true });
+      } catch {
+        /* not a file */
+      }
+    }
+    for (const d of Array.isArray(e.dirs_created) ? e.dirs_created : []) folders.push(d);
+  }
+  for (const p of [".gameoptimizer", "addons/gameoptimizer", "world/world_chunks", ...(procedural ? [] : ["world/world_builder.gd"])]) rmSync(join(root, p), { recursive: true, force: true });
+  // Folders the fixes made, deepest first, when they are empty now.
+  for (const d of folders.sort((a, b) => b.split("/").length - a.split("/").length)) {
+    const abs = inside(d);
+    try {
+      if (abs && readdirSync(abs).length === 0) rmdirSync(abs);
+    } catch {
+      /* gone already, or not empty */
+    }
+  }
+}
+
 export function writeDemoWorld(dir, { trees = 6000, rocks = 2500, houses = 500, lamps = 260, fences = 1500, extent = 2000, seed = 7, textureSize = 1024, force = false, procedural = false } = {}) {
-  if (existsSync(join(dir, "project.godot")) && !force) throw new Error(`${dir} already holds a Godot project (pass force to overwrite)`);
+  if (existsSync(join(dir, "project.godot"))) {
+    if (!force) throw new OptimizerError(`${dir} already holds a Godot project: nothing was written.`, "Pass force: true (on the command line --force) to overwrite it.");
+    clearEarlierRuns(dir, procedural);
+  }
   const r = rng(seed);
   const put = (file, content) => {
     const p = join(dir, file);

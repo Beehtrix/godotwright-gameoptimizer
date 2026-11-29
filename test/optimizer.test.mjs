@@ -77,8 +77,9 @@ test("dry run writes nothing; undo restores every byte", () => {
     assert.notDeepEqual(snapshot(d.dir), before);
     const list = call("optimizer_undo", { project: d.dir, list: true }).journal;
     assert.equal(list.length, 7);
-    // Undoing an early entry while later ones changed the same files is refused.
-    assert.equal(call("optimizer_undo", { project: d.dir, id: list.find((e) => e.fix === "ranges").id }).undone, null);
+    // Undoing an early entry while later ones changed the same files is refused: a failed call, nothing undone.
+    assert.throws(() => call("optimizer_undo", { project: d.dir, id: list.find((e) => e.fix === "ranges").id }), /changed the same files after entry .* Undo those first\./);
+    assert.equal(call("optimizer_undo", { project: d.dir, list: true }).journal.length, 7);
     for (let i = 0; i < 7; i++) assert.ok(call("optimizer_undo", { project: d.dir }).undone);
     assert.deepEqual(snapshot(d.dir), before);
     assert.equal(call("optimizer_undo", { project: d.dir }).undone, null);
@@ -298,7 +299,7 @@ test("textures and settings fixes", () => {
 test("partition: every object ends up in exactly one chunk, chunks are valid scenes", () => {
   const d = demo();
   try {
-    assert.match(call("optimizer_fix", { project: d.dir, fix: "partition" }).result.error, /install/);
+    assert.throws(() => call("optimizer_fix", { project: d.dir, fix: "partition" }), /install/);
     call("optimizer_fix", { project: d.dir, fix: "install" });
     const s0 = flat(d.dir);
     const names0 = new ResourceFile(read(d.dir, SCENE)).nodes.filter((n) => ["Forest", "Rocks", "Town", "Fences"].includes(n.attrs.parent)).map((n) => `${n.attrs.parent}/${n.attrs.name}`);

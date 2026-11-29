@@ -1,0 +1,37 @@
+{
+  "name": "gameoptimizer",
+  "displayName": "Godotwright Game Optimizer",
+  "version": "0.3.0",
+  "description": "Makes Godot 4 games run faster, measured: an audit from the project files (no Godot needed), a cost map of the open world, reversible fixes (world streaming, instancing, visibility ranges, texture and audio memory, quality tiers, adaptive resolution) and benchmarks with screenshot comparison that decide which fixes stay.",
+  "author": {
+    "name": "laaielichter",
+    "url": "https://github.com/laaielichter"
+  },
+  "homepage": "https://laaielichter.github.io/godotwright-gameoptimizer/",
+  "repository": "https://github.com/laaielichter/godotwright-gameoptimizer",
+  "license": "MIT",
+  "keywords": [
+    "godot",
+    "godot4",
+    "gamedev",
+    "performance",
+    "optimization",
+    "open-world",
+    "benchmark",
+    "mcp"
+  ],
+  "userConfig": {
+    "project": {
+      "type": "directory",
+      "title": "Godot project (optional)",
+      "description": "The folder with your project.godot, when it is not the folder Claude Code runs in. The skills and the game-optimizer agent pass it to the tools as project.",
+      "required": false
+    },
+    "godot": {
+      "type": "file",
+      "title": "Godot 4 program (optional)",
+      "description": "The Godot 4 binary, only for measuring (bench, census, import). Leave empty to look for godot on the PATH. The audit, the cost map and every fix work without it.",
+      "required": false
+    }
+  }
+}

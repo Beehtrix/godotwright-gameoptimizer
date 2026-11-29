@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "gameoptimizer": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "github:laaielichter/godotwright-gameoptimizer",
+        "mcp"
+      ],
+      "env": {
+        "GODOT": "${user_config.godot}",
+        "GAMEOPTIMIZER_PROJECT": "${user_config.project}"
+      }
+    }
+  }
+}

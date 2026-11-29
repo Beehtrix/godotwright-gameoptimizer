@@ -1,29 +1,41 @@
 # godotwright-gameoptimizer
 
 > Performance optimizer for Godot 4 games, built for coding agents. An MCP server and CLI by laaielichter that audit
-> a project from its files, predict rendering cost across an open world, apply reversible fixes and prove each one
-> with benchmarks and screenshot comparison. Node 20+, zero dependencies, MIT.
+> a project from its files, predict rendering cost across an open world, apply reversible fixes, prove each one
+> with benchmarks and screenshot comparison, and keep it fast with budgets in CI. Node 20+, zero dependencies, MIT.
 
 Start: `npx -y github:laaielichter/godotwright-gameoptimizer mcp` (MCP over stdio) or
-`npx -y github:laaielichter/godotwright-gameoptimizer audit <project>`.
+`npx -y github:laaielichter/godotwright-gameoptimizer audit <project>`. A call without `project` uses
+`$GAMEOPTIMIZER_PROJECT`, else the current folder. Measuring needs Godot 4.3+ (`godot` input or `$GODOT`; a wrong
+path is an error, never another godot on the PATH).
 
 ## Tools
 
-- optimizer_audit: findings with evidence and a plan of fixes. Accepts optional cell_size (metres) to control cost-map resolution; defaults based on world size. No Godot needed.
+- optimizer_status: where the project stands in the loop (Godot, runtime kit, journal, runs, baseline) and the next call, ready to make: a run after a fix repeats the baseline's launched scene, mode, route, time step, renderer, resolution, tier and headless, and it says keep only on "improvement, picture unchanged". baseline names the baseline run (default: "baseline" or a run whose label ends in it, such as fly-baseline: the one the newest run was measured like). Reads files only.
+- optimizer_audit: findings with evidence and a plan of fixes. target: desktop | mobile | web | steamdeck | vr. Optional cell_size (metres) for the cost map. No Godot needed.
 - optimizer_costmap: predicted triangles and draw calls per world cell, hotspots, a benchmark route.
 - optimizer_census: run the game (project or .pck), count the live tree, findings for worlds built from code.
 - optimizer_textures: GPU memory per texture.
-- optimizer_fix: install | policy | settings | textures | lods | lights | ranges | instancing | partition. dry_run supported.
-- optimizer_undo: undo the latest journal entry or a specified positive integer ID; invalid and unknown IDs return errors.
-- optimizer_bench: run the game in Godot, measure frame times, hitches, draw calls, memory, screenshots.
-- optimizer_compare: before and after, per metric and per screenshot, with a verdict.
-- optimizer_import: import assets, also on machines without a GPU.
-- optimizer_explain: why a finding costs performance and how the fix works.
+- optimizer_unused: files nothing refers to, by folder with their size. Read-only; exclude_filter gives the export_presets.cfg line.
+- optimizer_fix: install | policy | settings | physics | export | textures | audio | lods | lights | ranges | instancing | partition | origin. dry_run supported. physics takes interpolation (default true) and max_steps; export takes preset; audio takes min_seconds; origin takes threshold and needs install.
+- optimizer_undo: take a fix back: the latest journal entry, or id (a positive whole number that is in the journal; invalid and unknown ids are errors). Refused when a later fix touched the same files or uses what this one created (undo that one first), or when a file the fix wrote was edited since (force: true overwrites those edits; it does not skip the first check). A refusal is an error (isError, exit code 2) that says why; nothing is undone.
+- optimizer_bench: run the game in Godot, measure frame times, hitches, draw calls per pass, memory, screenshots, and what bounds the frame per station (gpu, cpu-render, script, physics, vsync, or unknown: headless, software renderer).
+- optimizer_compare: before and after, per metric and per screenshot, with a verdict, and which part of the frame the fix moved. Keep a fix only on "improvement, picture unchanged".
+- optimizer_history: every benchmark run, oldest first, with the change against the baseline.
+- optimizer_check: audit and last benchmark against budgets from gameoptimizer.json (schema: gameoptimizer.schema.json); exit 1 on a fail. save_baseline/new_only use gameoptimizer.baseline.json (commit it); sarif writes SARIF 2.1.0 with paths from the git root (sarif_root to override); require_measured fails measured budgets without a report.
+- optimizer_report: one Markdown page for a pull request (audit, fixes, runs, last comparison); write saves .gameoptimizer/report.md.
+- optimizer_import: import assets, also on machines without a GPU; ok: false with the reason when Godot fails.
+- optimizer_explain: why a finding costs performance and how the fix works. Takes a topic or any finding id.
 - optimizer_demo: write a heavy open-world demo project.
+
+MCP resources: gameoptimizer://guide/loop, gameoptimizer://guide/skill, gameoptimizer://runtime/api, gameoptimizer://explain/{topic} (a topic or a finding id).
+MCP prompts: optimize, fix-stutter, reduce-vram, optimize-for-mobile, ci-budget.
 
 ## Docs
 
-- [README](README.md): what it solves, install per agent, the numbers.
+- [README](README.md): what it solves, install per agent, the numbers, CI.
 - [AGENTS.md](AGENTS.md): the loop for agents, repository layout and rules.
-- [Runtime kit](runtime/addons/gameoptimizer/README.md): GOQuality, GOGovernor, GOStreamer, GOSpawnQueue, GOPrewarm, GOLod, GOProbe.
+- [Runtime kit](runtime/addons/gameoptimizer/README.md): GOQuality, GOGovernor, GOStreamer (manifest chunks and generator sources), GOOrigin, GOSpawnQueue, GOPrewarm, GOLod, GOWorldPolicy, GOProbe.
 - [Skill](skills/gameoptimizer/SKILL.md): the workflow as an agent skill.
+- [Claude Code plugin](plugins/gameoptimizer/README.md): the server, four skills, a subagent and a command.
+- [GEMINI.md](GEMINI.md): the Gemini CLI extension's context.

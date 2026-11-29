@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/laaielichter/godotwright-gameoptimizer/main/gameoptimizer.schema.json",
+  "title": "gameoptimizer.json",
+  "description": "Settings of godotwright-gameoptimizer for one Godot 4 project, in gameoptimizer.json next to project.godot: the hardware the game ships on, findings the team accepts and the budgets of optimizer_check. A mistake in the file is an error, never a silent default.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "This schema, so editors check the file: https://raw.githubusercontent.com/laaielichter/godotwright-gameoptimizer/main/gameoptimizer.schema.json"
+    },
+    "target": {
+      "enum": [
+        "desktop",
+        "mobile",
+        "web",
+        "steamdeck",
+        "vr"
+      ],
+      "default": "desktop",
+      "description": "Hardware the game ships on. Rules and recommended settings follow it; the target input of a tool overrides it."
+    },
+    "ignore": {
+      "type": "array",
+      "description": "Findings the team accepts. They leave the score, the plan, the budgets and the SARIF file, and the audit lists them as ignored.",
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/findingId"
+          },
+          {
+            "$ref": "#/$defs/ignoreRule"
+          }
+        ]
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "description": "Limits for optimizer_check. A _min budget fails below its limit, a _max budget above it. Measured budgets read an optimizer_bench report: without one they are skipped, and with require_measured they fail.",
+      "properties": {
+        "score_min": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "lowest audit score (0 to 100)"
+        },
+        "high_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "most high findings"
+        },
+        "medium_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "most medium findings"
+        },
+        "findings_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "most findings of any severity but info"
+        },
+        "texture_vram_mb_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "most estimated texture memory, in MB"
+        },
+        "view_triangles_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "most triangles in range of the camera, at the worst cell of any audited scene"
+        },
+        "view_draws_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "most mesh surfaces (draw calls per pass) in range of the camera, at the worst cell"
+        },
+        "scene_nodes_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "most nodes in one audited scene"
+        },
+        "frame_ms_p50_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "measured: median frame time in ms"
+        },
+        "frame_ms_p99_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "measured: 99th percentile frame time in ms"
+        },
+        "hitches_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "measured: most hitches in the run"
+        },
+        "draw_calls_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "measured: most draw calls in a frame"
+        },
+        "video_mem_mb_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "measured: most video memory in MB"
+        },
+        "nodes_max": {
+          "type": "number",
+          "minimum": 0,
+          "description": "measured: most nodes in the tree"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "findingId": {
+      "type": "string",
+      "pattern": "^(?=[\\s\\S]*\\S)[^*]*\\*?$",
+      "description": "A finding id, or a family of ids that ends in * (script/*). A * anywhere else is refused.",
+      "examples": [
+        "world/no-occluders",
+        "script/*"
+      ]
+    },
+    "ignoreRule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/findingId"
+        },
+        "file": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "Only the evidence in files that match this glob (project-relative or res://): * stays inside a folder, ** crosses folders, a trailing / means everything below. A finding left without evidence is dropped; one without evidence goes by its scene.",
+          "examples": [
+            "debug/**",
+            "levels/test_*.tscn"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "Why the team accepts it: shown with the ignored finding."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
