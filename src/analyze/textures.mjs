@@ -199,10 +199,10 @@ export function textureInventory(project) {
     // width and height stay the source's; the GPU holds the imported size.
     const sizeLimit = Number(imp?.param("process/size_limit")) || 0;
     const gpu = { ...info, ...importedSize(info.width, info.height, imp ? sizeLimit || fallbackLimit(mode) : 0) };
-    // A gray image keeps 1 or 2 bytes per pixel only where the import keeps its format: VRAM Uncompressed, or
-    // lossless stored as PNG (force_png, or too large for WebP). The default lossless import stores WebP (RGB8/RGBA8).
+    // A gray image keeps 1 or 2 bytes per pixel where the import keeps its format: VRAM Uncompressed and lossless
+    // (measured in Godot 4.7.2: a gray PNG imported lossless loads as L8, WebP or PNG alike). Lossy WebP is RGB8/RGBA8.
     const lossless = mode === 0 || mode === undefined;
-    const keepFormat = mode === 3 || (lossless && (forcePng || Math.max(gpu.width, gpu.height) > 16383));
+    const keepFormat = mode === 3 || lossless;
     const fixed = direct ? { width: gpu.width, height: gpu.height, alpha: info.alpha, layers: info.layers } : gpu; // a DDS re-exported block-compressed
     list.push({ path: f, width: info.width, height: info.height, sizeLimit, alpha: info.alpha, channels: info.channels, bytes: info.bytes, imported: !!imp, direct, importer, mode, compressed, mipmaps, highQuality, hdr, keepFormat, detect3d: detect, in3d, vram: vramBytes(gpu, { compressed, mipmaps, hdr, highQuality, keepFormat }), vramIfFixed: in3d ? vramBytes(fixed, { compressed: true, mipmaps: true, hdr, highQuality }) : null });
   }

@@ -155,8 +155,8 @@ export function imageInfo(path) {
  * - VRAM-compressed: S3TC is BC1, 4 bits per pixel, for an image without alpha and BC3, 8 bits, with alpha; BPTC
  *   (compress/high_quality, and every HDR image) is 8 bits (ResourceImporterTexture, etcpak and betsy).
  * - Uncompressed: 4 bytes per pixel (RGB8 is widened to RGBA8 on upload), 8 for HDR. An L8 or LA8 image stays 1 or 2
- *   bytes only where the import keeps its format (`keepFormat`: VRAM Uncompressed, or lossless stored as PNG); the
- *   default lossless and lossy imports store WebP, which loads as RGB8 or RGBA8.
+ *   bytes where the import keeps its format (`keepFormat`: VRAM Uncompressed and lossless; measured in Godot 4.7.2);
+ *   lossy WebP loads as RGB8 or RGBA8.
  */
 export function vramBytes({ width, height, alpha, channels, bitsPerPixel, layers = 1 }, { compressed, mipmaps, hdr = false, highQuality = false, keepFormat = false }) {
   const px = width * height * layers;

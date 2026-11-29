@@ -1,0 +1,15 @@
+# Store text files with LF line endings, whatever the editor or OS uses, so a Windows checkout cannot turn a one-line
+# change into a whole-file diff, and the runtime kit a fix copies into a game is the same bytes on every OS.
+* text=auto eol=lf
+
+# Binary files: never touch them.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.glb binary
+*.pck binary
+*.exr binary
+*.hdr binary
+*.wav binary
+*.ogg binary

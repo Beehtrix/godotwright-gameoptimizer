@@ -230,7 +230,7 @@ test("png: color type and tRNS give alpha and channels as Godot loads them (#3)"
   }
 });
 
-test("textures: opaque PNGs count as BC1 after the fix; gray ones keep 1 byte only where the import keeps L8 (#3)", () => {
+test("textures: opaque PNGs count as BC1 after the fix; gray ones keep 1 byte where the import keeps L8 (#3)", () => {
   const files = { "main.tscn": scene3d, "rock.tres": material3d("rgb.png", "gray.png"), "rgb.png": rgb(1024, 1024), "rgb.png.import": textureImport(), "gray.png": pngOf(1024, 1024, 0), "gray.png.import": textureImport(), "vram.png": pngOf(1024, 1024, 0), "vram.png.import": textureImport({ mode: 3 }), "hq.png": rgb(1024, 1024), "hq.png.import": textureImport({ mode: 2, highQuality: true, mipmaps: true }) };
   const webp = project(files);
   const png = project(files, { settings: ["textures/lossless_compression/force_png=true"] });
@@ -238,7 +238,7 @@ test("textures: opaque PNGs count as BC1 after the fix; gray ones keep 1 byte on
     const t = inv(webp);
     assert.equal(t.get("rgb.png").vram, 1024 * 1024 * 4);
     assert.equal(t.get("rgb.png").vramIfFixed, 699051, "BC1 with mipmaps");
-    assert.equal(t.get("gray.png").vram, 1024 * 1024 * 4, "default lossless is WebP: RGB8, uploaded as RGBA8");
+    assert.equal(t.get("gray.png").vram, 1024 * 1024, "lossless keeps L8 (Godot 4.7.2 loads it as L8)");
     assert.equal(t.get("vram.png").vram, 1024 * 1024, "VRAM Uncompressed keeps L8");
     assert.equal(t.get("hq.png").vram, 1398101, "compress/high_quality is BPTC: 8 bits");
     assert.equal(inv(png).get("gray.png").vram, 1024 * 1024, "force_png keeps L8");
@@ -536,8 +536,9 @@ test("Godot imports textures in the formats the VRAM estimate assumes (headless)
     assert.equal(got.rgba[0], "DXT5");
     assert.equal(got.hq[0], "BPTC_RGBA");
     for (const n of ["rgb", "rgba", "hq"]) assert.ok(Math.abs(got[n][1] - t.get(`${n}.png`).vram) / got[n][1] < 0.01, `${n}: ${got[n][1]} bytes, estimated ${t.get(`${n}.png`).vram}`);
-    // Lossless is WebP by default: a gray PNG loads as RGB8. VRAM Uncompressed keeps L8, 1 byte per pixel.
-    assert.equal(got.gray[0], "RGB8");
+    // Lossless and VRAM Uncompressed keep L8, 1 byte per pixel (CI with Godot 4.7.2 showed L8 for the default lossless import).
+    assert.equal(got.gray[0], "L8");
+    assert.equal(got.gray[1], t.get("gray.png").vram);
     assert.equal(got.gray_vram[0], "L8");
     assert.equal(got.gray_vram[1], t.get("gray_vram.png").vram);
     // force_png: lossless keeps L8 too.

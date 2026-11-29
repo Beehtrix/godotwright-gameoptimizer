@@ -138,7 +138,7 @@ func _ready():
   "i18n/text.csv": "keys,en\nHELLO,Hello\n",
   "i18n/text.csv.import": `[remap]\n\nimporter="csv_translation"\ntype="Translation"\n\n[deps]\n\nfiles=["res://i18n/text.en.translation"]\nsource_file="res://i18n/text.csv"\ndest_files=["res://i18n/text.en.translation"]\n\n[params]\n\ncompress=true\n`,
   "i18n/text.en.translation": "RSRC",
-  "Scripts/Thing.cs": 'using Godot;\n// GD.Load<PackedScene>("res://old/in_comment.tscn");\npublic partial class Thing : Node { public override void _Ready() { GD.Load<PackedScene>(@"res://cs/scene.tscn"); } }\n',
+  "csharp/Thing.cs": 'using Godot;\n// GD.Load<PackedScene>("res://old/in_comment.tscn");\npublic partial class Thing : Node { public override void _Ready() { GD.Load<PackedScene>(@"res://cs/scene.tscn"); } }\n',
   "cs/scene.tscn": scene(),
   "export_presets.cfg": `[preset.0]\n\nname="Linux"\nplatform="Linux/X11"\nrunnable=true\nexport_filter="all_resources"\ninclude_filter="extra/*.json"\nexclude_filter="excluded/*"\nexport_path=""\n\n[preset.0.options]\n\ncustom_template/debug=""\n`,
   "extra/data.json": "{}",
@@ -189,7 +189,7 @@ test("deps: edges of every kind, uid and relative paths, comments ignored", () =
       ["i18n/text.csv", "i18n/text.en.translation", "import"],
       ["i18n/text.en.translation", "i18n/text.csv", "generated"],
       ["autoload/game.gd", "ui/hud.tscn", "preload"],
-      ["Scripts/Thing.cs", "cs/scene.tscn", "load"],
+      ["csharp/Thing.cs", "cs/scene.tscn", "load"],
       ["old/old_level.tscn", "old/old_tex.png", "ext_resource"],
       ["addons/tool/plugin.cfg", "addons/tool/plugin.gd", "load"],
     ];
@@ -205,7 +205,7 @@ test("deps: edges of every kind, uid and relative paths, comments ignored", () =
     assert.deepEqual(g.roots.filter((r) => r.kind === "autoload").map((r) => [r.via, r.file]), [["Game", "autoload/game.gd"], ["Plain", "autoload/plain.gd"]]);
     for (const f of ["icon.svg", "art/splash.png", "ui/theme.tres", "env.tres", "i18n/text.en.translation", "art/logo.png", "art/logo_fr.png", "addons/tool/plugin.cfg", "default_bus_layout.tres"]) assert.ok(root(f, "setting"), f);
     assert.ok(root("extra/data.json", "export_filter"));
-    assert.ok(root("Scripts/Thing.cs", "csharp"));
+    assert.ok(root("csharp/Thing.cs", "csharp"));
     assert.ok(root("models/lost_Albedo.png", "generated"), "an extracted texture whose model is gone is kept");
 
     const prefixes = g.dynamicPrefixes.map((d) => `${d.prefix}@${d.from}:${d.line}`);
