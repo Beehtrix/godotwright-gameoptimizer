@@ -1,5 +1,6 @@
 extends Node3D
-# Exercises every script of the addon when started with `-- --selftest`.
+# Exercises every script of the addon when started with `-- --selftest`; `-- --selftest-origin` runs only the
+# floating-origin checks (CI runs those once more with Jolt Physics).
 
 # The census tool is a SceneTree script; its helpers are static, so they can be checked here.
 const Census := preload("res://tools/go_census.gd")
@@ -12,8 +13,11 @@ func _ready() -> void:
 	var world: GOStreamer = $World
 	world.chunk_loaded.connect(func(_id: String) -> void: _loaded += 1)
 	world.chunk_unloaded.connect(func(_id: String) -> void: _unloaded += 1)
-	if "--selftest" in OS.get_cmdline_user_args():
+	var args := OS.get_cmdline_user_args()
+	if "--selftest" in args:
 		_selftest.call_deferred()
+	elif "--selftest-origin" in args:
+		_selftest_origin.call_deferred()
 
 
 func _check(ok: bool, what: String) -> void:
@@ -408,5 +412,318 @@ func _selftest() -> void:
 	policy.queue_free()
 	stage.queue_free()
 	stager.queue_free()
+	await get_tree().process_frame
+
+	await _generator_checks()
+	await _origin_checks()
 	print("SELFTEST DONE")
 	get_tree().quit()
+
+
+func _selftest_origin() -> void:
+	print("physics: ", ProjectSettings.get_setting("physics/3d/physics_engine"))
+	await _origin_checks()
+	print("ORIGIN DONE")
+	get_tree().quit()
+
+
+## The cells of a one-row source whose box is within `radius` of `center` on the ground plane.
+func _cells_within(center: Vector3, size: float, radius: float) -> Array[Vector3i]:
+	var out: Array[Vector3i] = []
+	for x: int in range(floori((center.x - radius) / size), floori((center.x + radius) / size) + 1):
+		for z: int in range(floori((center.z - radius) / size), floori((center.z + radius) / size) + 1):
+			var nearest := Vector2(clampf(center.x, x * size, x * size + size), clampf(center.z, z * size, z * size + size))
+			if nearest.distance_to(Vector2(center.x, center.z)) <= radius:
+				out.append(Vector3i(x, 0, z))
+	return out
+
+
+func _same_cells(a: Array[Vector3i], b: Array[Vector3i]) -> bool:
+	if a.size() != b.size():
+		return false
+	for cell: Vector3i in a:
+		if not b.has(cell):
+			return false
+	return true
+
+
+## Distance on the ground plane from a point to the box of a cell.
+func _cell_distance(center: Vector3, cell: Vector3i, size: float) -> float:
+	var nearest := Vector2(clampf(center.x, cell.x * size, cell.x * size + size), clampf(center.z, cell.z * size, cell.z * size + size))
+	return nearest.distance_to(Vector2(center.x, center.z))
+
+
+## A world built from code: GOStreamer generator sources build cells on worker threads, attach them in slices,
+## give them back to release (or a pool) when they go, and leave empty cells empty.
+func _generator_checks() -> void:
+	var gen := GOStreamer.new()
+	gen.name = "Generated"
+	add_child(gen)
+	var lock := Mutex.new()
+	var counts := {"built": 0, "worker": 0, "released": 0, "with_node": 0}
+	var main_thread := OS.get_main_thread_id()
+	var build := func(cell: Vector3i) -> Node:
+		var root := Node3D.new()
+		for index: int in 30:
+			var part := MeshInstance3D.new()
+			part.position = Vector3(0.5 + index * 0.5, 0.0, 8.0)
+			root.add_child(part)
+		lock.lock()
+		counts["built"] += 1
+		if OS.get_thread_caller_id() != main_thread:
+			counts["worker"] += 1
+		lock.unlock()
+		return root
+	var release := func(_cell: Vector3i, given: Node) -> bool:
+		counts["released"] += 1
+		if given != null:
+			counts["with_node"] += 1
+		return false
+	var options := {"load_radius": 41.0, "unload_radius": 57.0}
+	_check(gen.register_source(&"terrain", 16.0, build, release, options), "a generator source registers")
+	gen.set_focus_position(Vector3(8, 0, 8))
+	await _settle(gen)
+	var near := _cells_within(Vector3(8, 0, 8), 16.0, 41.0)
+	var loaded := gen.get_loaded_cells(&"terrain")
+	_check(near.size() > 8 and _same_cells(loaded, near), "a source loads the cells within its radius (%d of %d)" % [loaded.size(), near.size()])
+	var sample := gen.get_cell_node(&"terrain", Vector3i(1, 0, -1)) as Node3D
+	_check(sample != null and sample.get_parent() == gen and sample.get_child_count() == 30 and sample.global_position.is_equal_approx(Vector3(16, 0, -16)),
+			"a generated cell sits at its corner with all its children")
+	lock.lock()
+	var built := int(counts["built"])
+	var worker := int(counts["worker"])
+	lock.unlock()
+	_check(built == near.size() and worker == built, "builds ran on worker threads, once per cell (%d of %d)" % [worker, built])
+	gen.set_focus_position(Vector3(208, 0, 8))
+	await _settle(gen)
+	var far := _cells_within(Vector3(208, 0, 8), 16.0, 41.0)
+	loaded = gen.get_loaded_cells(&"terrain")
+	_check(_same_cells(loaded, far) and int(counts["released"]) == near.size() and int(counts["with_node"]) == near.size() and gen.get_child_count() == far.size(),
+			"moving on releases the old cells with their nodes and loads the new ones (%d released, %d children)" % [int(counts["released"]), gen.get_child_count()])
+
+	# A pool: release keeps the nodes, which leave the tree and are not freed.
+	var pool: Array[Node] = []
+	var keep := func(_cell: Vector3i, given: Node) -> bool:
+		if given != null:
+			pool.append(given)
+		return true
+	gen.register_source(&"terrain", 16.0, build, keep, options)
+	_check(int(counts["released"]) == near.size() + far.size(), "registering a name again releases the cells of the old source")
+	await _settle(gen)
+	var pooled := gen.get_loaded_cells(&"terrain").size()
+	gen.unregister_source(&"terrain")
+	await _settle(gen)
+	var kept := pool.size() == pooled and pooled > 0
+	for node: Node in pool:
+		kept = kept and is_instance_valid(node) and not node.is_inside_tree() and node.get_child_count() == 30
+	_check(kept and gen.get_child_count() == 0 and gen.get_loaded_cells(&"terrain").is_empty(), "unregister_source gives a pool its nodes whole, out of the tree (%d)" % pool.size())
+	for node: Node in pool:
+		node.free()
+
+	# Built on the main thread, with empty cells: they count as loaded and have no node.
+	var sparse := func(cell: Vector3i) -> Node:
+		if posmod(cell.x + cell.z, 2) == 1:
+			return null
+		return build.call(cell)
+	var empty_releases := [0]
+	var count_empty := func(_cell: Vector3i, given: Node) -> bool:
+		if given == null:
+			empty_releases[0] += 1
+		return false
+	var before_worker := int(counts["worker"])
+	var before_built := int(counts["built"])
+	gen.register_source(&"sparse", 16.0, sparse, count_empty, {"load_radius": 41.0, "unload_radius": 57.0, "threaded": false})
+	await _settle(gen)
+	loaded = gen.get_loaded_cells(&"sparse")
+	var full := 0
+	for cell: Vector3i in far:
+		if posmod(cell.x + cell.z, 2) == 0:
+			full += 1
+	_check(_same_cells(loaded, far) and gen.get_child_count() == full and int(counts["worker"]) == before_worker and int(counts["built"]) == before_built + full,
+			"a source with threaded off builds on the main thread; empty cells load without a node (%d of %d with nodes)" % [gen.get_child_count(), loaded.size()])
+	gen.unregister_source(&"sparse")
+	await _settle(gen)
+	_check(empty_releases[0] == far.size() - full and gen.get_child_count() == 0, "empty cells are released too (%d)" % empty_releases[0])
+	gen.queue_free()
+	await get_tree().process_frame
+
+
+## A body for the origin checks: a box or a sphere, as a child of `parent`.
+func _body(body: PhysicsBody3D, shape: Shape3D, parent: Node, at: Vector3) -> PhysicsBody3D:
+	var collision := CollisionShape3D.new()
+	collision.shape = shape
+	body.add_child(collision)
+	parent.add_child(body)
+	body.global_position = at
+	return body
+
+
+## GOOrigin: past the threshold the world shifts back in one physics frame. Bodies keep their velocity, a crate on a
+## kinematic platform stays on it, the streamers keep what they loaded, and nothing drifts over many shifts.
+func _origin_checks() -> void:
+	var world: GOStreamer = $World
+	var cam: Camera3D = $Cam
+	var origin := GOOrigin.new()
+	origin.enabled = false
+	origin.threshold = 60.0
+	origin.cell_size = 32.0
+	add_child(origin)
+	var shifts: Array[Vector3] = []
+	origin.origin_shifted.connect(func(by: Vector3) -> void: shifts.append(by))
+	var gen := GOStreamer.new()
+	gen.name = "OriginCells"
+	add_child(gen)
+	var ground := func(_cell: Vector3i) -> Node:
+		var root := Node3D.new()
+		root.add_child(Node3D.new())
+		return root
+	gen.register_source(&"ground", 16.0, ground, Callable(), {"load_radius": 40.0, "unload_radius": 56.0})
+
+	var slab := BoxShape3D.new()
+	slab.size = Vector3(6, 0.5, 6)
+	var platform := _body(AnimatableBody3D.new(), slab, self, Vector3(112, 30, 112))
+	var small := BoxShape3D.new()
+	small.size = Vector3(0.5, 0.5, 0.5)
+	var crate := _body(RigidBody3D.new(), small, self, Vector3(112, 30.51, 112)) as RigidBody3D
+	var ball := _body(RigidBody3D.new(), SphereShape3D.new(), self, Vector3(112, 60, 112)) as RigidBody3D
+	ball.gravity_scale = 0.0
+	ball.linear_damp_mode = RigidBody3D.DAMP_MODE_REPLACE
+	ball.angular_damp_mode = RigidBody3D.DAMP_MODE_REPLACE
+	ball.linear_damp = 0.0
+	ball.angular_damp = 0.0
+	ball.can_sleep = false
+	ball.linear_velocity = Vector3(5, 0, 0)
+	ball.angular_velocity = Vector3(0, 1, 0)
+	# A projectile with top_level under the camera: it does not follow its parent, so GOOrigin moves it itself.
+	var bullet := RigidBody3D.new()
+	bullet.top_level = true
+	bullet.gravity_scale = 0.0
+	bullet.linear_damp_mode = RigidBody3D.DAMP_MODE_REPLACE
+	bullet.linear_damp = 0.0
+	bullet.can_sleep = false
+	_body(bullet, SphereShape3D.new(), cam, Vector3(112, 80, 112))
+	bullet.linear_velocity = Vector3(0, 0, 3)
+	var smoke := GPUParticles3D.new()
+	smoke.local_coords = false
+	smoke.amount = 8
+	smoke.position = Vector3(112, 10, 112)
+	add_child(smoke)
+
+	cam.position = Vector3(112, 6, 112)
+	await _settle(world)
+	await _settle(gen)
+	for index: int in 90:
+		await get_tree().physics_frame
+	var world_stats := world.get_stats()
+	var gen_stats := gen.get_stats()
+	var ids := world.get_loaded_ids()
+	var cells := gen.get_loaded_cells(&"ground")
+	var unloaded_before := _unloaded
+	var chunk := world.get_chunk_node("c_3_3") as Node3D
+	var chunk_at := chunk.global_position if chunk != null else Vector3.ZERO
+	var cell_node := gen.get_cell_node(&"ground", Vector3i(7, 0, 7)) as Node3D
+	var cell_at := cell_node.global_position if cell_node != null else Vector3.ZERO
+	var crate_on := crate.global_position - platform.global_position
+	var crate_slept := bool(PhysicsServer3D.body_get_state(crate.get_rid(), PhysicsServer3D.BODY_STATE_SLEEPING))
+
+	await get_tree().physics_frame
+	var bullet_at := bullet.global_position
+	var shifted := origin.check()
+	var offset := origin.get_origin_offset()
+	# 112 m is 3.5 cells of 32: half a cell rounds toward zero; the height stays (vertical is off).
+	_check(shifted and offset.is_equal_approx(Vector3(96, 0, 96)) and shifts.size() == 1 and shifts[0].is_equal_approx(offset),
+			"origin: past the threshold the world shifts back by whole cells (%s)" % offset)
+	_check(cam.global_position.distance_to(Vector3(16, 6, 16)) < 0.01, "origin: the camera is near the origin again (%s)" % cam.global_position)
+	_check(chunk != null and world.get_origin_offset().is_equal_approx(offset) and chunk.global_position.distance_to(chunk_at - offset) < 0.01,
+			"origin: the streamer is told, and its chunks move back with the world")
+	_check(cell_node != null and cell_node.global_position.distance_to(cell_at - offset) < 0.01, "origin: generated cells move back with the world")
+	_check(bullet.global_position.distance_to(bullet_at - offset) < 0.01, "origin: a top_level body that does not follow its parent is moved too")
+	var last: Dictionary = origin.get_stats()["last"]
+	_check(int(last["particles"]) == 1 and int(last["kinematic"]) >= 1 and int(last["bodies"]) >= 3,
+			"origin: the shift handled the bodies and restarted the world-space particles (%s)" % last)
+	await get_tree().physics_frame
+	var platform_velocity: Vector3 = PhysicsServer3D.body_get_state(platform.get_rid(), PhysicsServer3D.BODY_STATE_LINEAR_VELOCITY)
+	_check(platform_velocity.length() < 1.0, "origin: a kinematic platform does not get the shift as a velocity (%.1f m/s)" % platform_velocity.length())
+	for index: int in 30:
+		await get_tree().physics_frame
+	await get_tree().process_frame
+	var world_after := world.get_stats()
+	var gen_after := gen.get_stats()
+	_check(int(world_after["loads_total"]) == int(world_stats["loads_total"]) and int(world_after["unloads_total"]) == int(world_stats["unloads_total"])
+			and _unloaded == unloaded_before and world.get_loaded_ids() == ids, "origin: the streamer loads and unloads nothing because of a shift")
+	_check(int(gen_after["loads_total"]) == int(gen_stats["loads_total"]) and int(gen_after["unloads_total"]) == int(gen_stats["unloads_total"])
+			and _same_cells(gen.get_loaded_cells(&"ground"), cells), "origin: a generator source builds and releases nothing because of a shift")
+	_check(ball.linear_velocity.distance_to(Vector3(5, 0, 0)) < 0.01 and ball.angular_velocity.distance_to(Vector3(0, 1, 0)) < 0.01
+			and bullet.linear_velocity.distance_to(Vector3(0, 0, 3)) < 0.01, "origin: rigid bodies keep their velocity (%s, %s)" % [ball.linear_velocity, bullet.linear_velocity])
+	var crate_now := crate.global_position - platform.global_position
+	_check(crate_now.distance_to(crate_on) < 0.05 and crate.linear_velocity.length() < 0.5,
+			"origin: a crate on a kinematic platform stays on it (moved %.3f m, %.2f m/s)" % [crate_now.distance_to(crate_on), crate.linear_velocity.length()])
+	print("origin: the crate slept before the shift: %s, now: %s" % [crate_slept, PhysicsServer3D.body_get_state(crate.get_rid(), PhysicsServer3D.BODY_STATE_SLEEPING)])
+
+	# With vertical on, a climb shifts Y by whole cells as well; off again, heights stay.
+	origin.vertical = true
+	await get_tree().physics_frame
+	var level := origin.get_origin_offset()
+	cam.global_position += Vector3(0, 100, 0)
+	var climbed := origin.check()
+	var rise := origin.get_origin_offset() - level
+	_check(climbed and rise.is_equal_approx(Vector3(0, 96, 0)) and absf(cam.global_position.y - 10.0) < 0.01,
+			"origin: with vertical on, a climb shifts the world down by whole cells (%s)" % rise)
+	origin.vertical = false
+	# Back to 6 m in the world (the world is 96 m lower now); far below the origin, but height alone does not count.
+	cam.global_position.y = 6.0 - rise.y
+	_check(not origin.check(), "origin: with vertical off, height alone does not shift")
+
+	# A 2 km flight at 20 m per physics frame: many shifts, never far from the origin, no drift.
+	origin.enabled = true
+	await get_tree().physics_frame
+	var start_world := origin.world_position(cam.global_position)
+	var ball_start := origin.world_position(ball.global_position)
+	var farthest := 0.0
+	for index: int in 100:
+		await get_tree().physics_frame
+		farthest = maxf(farthest, Vector2(cam.global_position.x, cam.global_position.z).length())
+		cam.global_position += Vector3(20, 0, 0)
+	await get_tree().physics_frame
+	farthest = maxf(farthest, Vector2(cam.global_position.x, cam.global_position.z).length())
+	var traveled := origin.world_position(cam.global_position) - start_world
+	var ball_moved := origin.world_position(ball.global_position) - ball_start
+	var expected := 5.0 * 101.0 / float(Engine.physics_ticks_per_second)
+	var count := int(origin.get_stats()["shifts"])
+	_check(traveled.distance_to(Vector3(2000, 0, 0)) < 0.01 and farthest <= origin.threshold + 0.01 and count > 20,
+			"origin: a 2 km flight shifts %d times, stays within %.1f m of the origin (on the ground plane) and does not drift (%.4f m)" % [count, farthest, traveled.distance_to(Vector3(2000, 0, 0))])
+	_check(absf(ball_moved.x - expected) < 0.2 and absf(ball_moved.y) < 0.01 and absf(ball_moved.z) < 0.01,
+			"origin: across the shifts a body moves by its own velocity only (%.2f m, %.2f expected)" % [ball_moved.x, expected])
+	for index: int in 120:
+		await get_tree().process_frame
+	await _settle(gen)
+	var focus_world := origin.world_position(cam.global_position)
+	var missing := 0
+	for cell: Vector3i in _cells_within(focus_world, 16.0, 39.9):
+		if not gen.get_loaded_cells(&"ground").has(cell):
+			missing += 1
+	var stray := 0
+	var misplaced := 0
+	for cell: Vector3i in gen.get_loaded_cells(&"ground"):
+		if _cell_distance(focus_world, cell, 16.0) > 56.01:
+			stray += 1
+		var node := gen.get_cell_node(&"ground", cell) as Node3D
+		if node == null or node.global_position.distance_to(Vector3(cell) * 16.0 - gen.get_origin_offset()) > 0.01:
+			misplaced += 1
+	_check(missing == 0 and stray == 0 and misplaced == 0 and not gen.get_loaded_cells(&"ground").is_empty(),
+			"origin: after the flight the generated cells around the camera are loaded where they belong (%d missing, %d stray, %d misplaced)" % [missing, stray, misplaced])
+
+	# Back to where it started (in world coordinates): one more shift, and the chunks load where they belong.
+	cam.global_position = origin.local_position(Vector3(112, 6, 112))
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	await _settle(world)
+	var back := world.get_chunk_node("c_3_3") as Node3D
+	_check(back != null and back.global_position.distance_to(-world.get_origin_offset()) < 0.01 and world.get_origin_offset().is_equal_approx(origin.get_origin_offset())
+			and origin.world_position(cam.global_position).distance_to(Vector3(112, 6, 112)) < 0.01,
+			"origin: back where it started, the streamer loads its chunks where they belong")
+	origin.queue_free()
+	gen.queue_free()
+	for node: Node in [platform, crate, ball, bullet, smoke]:
+		node.queue_free()
+	await get_tree().process_frame

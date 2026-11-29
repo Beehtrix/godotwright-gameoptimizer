@@ -22,12 +22,19 @@ if (process.env.GO_TEST_GODOT) {
 const skip = godot ? false : "set GO_TEST_GODOT=1 and GODOT to run";
 const clean = (out) => out.split("\n").filter((l) => /^(SCRIPT ERROR|ERROR|WARNING)/.test(l) && !/alsa|audio|pulse|status < 0|xkb|x11/i.test(l));
 
-/** The self-test project with the kit (and the census tool, whose static helpers it checks), imported. */
-function selftestProject() {
+/**
+ * The self-test project with the kit (and the census tool, whose static helpers it checks), imported. `settings`
+ * go into override.cfg, which Godot reads on top of project.godot ({"physics": {"3d/physics_engine": "..."}}).
+ */
+function selftestProject(settings = null) {
   const dir = mkdtempSync(join(tmpdir(), "go-rt-"));
   cpSync(join(here, "godot", "selftest"), dir, { recursive: true });
   cpSync(join(here, "..", "runtime", "addons"), join(dir, "addons"), { recursive: true });
   cpSync(join(here, "..", "runtime", "tools"), join(dir, "tools"), { recursive: true });
+  if (settings) {
+    const ini = Object.entries(settings).map(([section, values]) => `[${section}]\n\n${Object.entries(values).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join("\n")}\n`);
+    writeFileSync(join(dir, "override.cfg"), ini.join("\n"));
+  }
   spawnSync(godot, ["--headless", "--path", dir, "--import"], { encoding: "utf8", timeout: 120_000 });
   return dir;
 }
@@ -42,6 +49,25 @@ test("runtime kit self-test in Godot (headless)", { skip, timeout: 300_000 }, ()
     assert.deepEqual(failed, []);
     assert.ok(out.split("\n").filter((l) => l.startsWith("PASS ")).length >= 40);
     assert.deepEqual(clean(out).filter((l) => /SCRIPT ERROR/.test(l)), []);
+    // The floating origin and the generator sources ran (their checks are part of the self-test).
+    assert.match(out, /PASS origin: a 2 km flight shifts/);
+    assert.match(out, /PASS a source loads the cells within its radius/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("floating origin with Jolt Physics: bodies, platforms and streamers come through a shift (headless)", { skip, timeout: 300_000 }, () => {
+  // New projects use Jolt from Godot 4.6; it moves and wakes bodies differently from Godot Physics.
+  const dir = selftestProject({ physics: { "3d/physics_engine": "Jolt Physics" } });
+  try {
+    const r = spawnSync(godot, ["--headless", "--path", dir, "--", "--selftest-origin"], { encoding: "utf8", timeout: 240_000 });
+    const out = r.stdout + r.stderr;
+    assert.match(out, /ORIGIN DONE/, out.slice(-2000));
+    assert.match(out, /^physics: Jolt Physics$/m, "the run used Jolt");
+    assert.deepEqual(out.split("\n").filter((l) => l.startsWith("FAIL ")), []);
+    assert.ok(out.split("\n").filter((l) => l.startsWith("PASS origin: ")).length >= 14);
+    assert.deepEqual(clean(out).filter((l) => /SCRIPT ERROR/.test(l)), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -53,7 +79,7 @@ test("the kit compiles without Godot's global class cache (a project that was ne
     // What `fix install` leaves behind before anything has imported the project again: class_name GOLod,
     // GOStreamer and GOPrewarm are not in the list, so a script that names them does not compile.
     writeFileSync(join(dir, ".godot", "global_script_class_cache.cfg"), "list=Array[Dictionary]([])\n");
-    const kit = ["go_quality", "go_governor", "go_streamer", "go_spawn_queue", "go_prewarm", "go_lod", "go_world_policy", "go_probe"];
+    const kit = ["go_quality", "go_governor", "go_streamer", "go_spawn_queue", "go_prewarm", "go_lod", "go_world_policy", "go_probe", "go_origin"];
     writeFileSync(join(dir, "compile_kit.gd"), `extends SceneTree\nfunc _init() -> void:\n\tvar ok := 0\n\tfor name: String in ${JSON.stringify(kit)}:\n\t\tvar script: Script = load("res://addons/gameoptimizer/%s.gd" % name)\n\t\tif script != null and script.can_instantiate():\n\t\t\tok += 1\n\t\telse:\n\t\t\tprint("KIT BROKEN ", name)\n\tprint("KIT OK ", ok)\n\tquit()\n`);
     const r = spawnSync(godot, ["--headless", "--path", dir, "-s", "res://compile_kit.gd"], { encoding: "utf8", timeout: 120_000 });
     const out = r.stdout + r.stderr;

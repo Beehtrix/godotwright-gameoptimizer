@@ -5,13 +5,14 @@ The Godot side of godotwright-gameoptimizer. Copy `addons/gameoptimizer/` into a
 Engine features newer than 4.3 (SMAA, the viewport's anisotropic filtering, SSR half size, the current rendering
 method) are used only where the running Godot has them. The scripts load each other by path, so a project that was
 never opened in the editor runs them; your own scripts need one import (or the editor) before they can name
-`GOStreamer`, `GOPrewarm` or `GOLod`.
+`GOStreamer`, `GOOrigin`, `GOPrewarm` or `GOLod`.
 
 | Script | What it is | For |
 | --- | --- | --- |
 | `go_quality.gd` | autoload `GOQuality` | quality tiers that apply at runtime |
 | `go_governor.gd` | autoload `GOGovernor` | holds a frame rate by scaling resolution and settings |
-| `go_streamer.gd` | `class_name GOStreamer` (Node3D) | loads world chunks around the camera without hitches |
+| `go_streamer.gd` | `class_name GOStreamer` (Node3D) | loads world chunks (from a manifest, or built by code) around the camera without hitches |
+| `go_origin.gd` | `class_name GOOrigin` (Node) | floating origin: keeps the camera near 0,0,0 in a big world |
 | `go_spawn_queue.gd` | autoload `GOSpawnQueue` | adds nodes a few per frame |
 | `go_prewarm.gd` | `class_name GOPrewarm` (Node) | compiles pipelines behind a loading screen |
 | `go_lod.gd` | `class_name GOLod` | scales visibility ranges by one bias |
@@ -88,8 +89,122 @@ tree and comes back carries on.
   `max_concurrent_loads` (3), `predictive` and `look_ahead_seconds` (chunks ahead of the movement first), `target`
   (empty: the current Camera3D), `threaded_instantiate` (build nodes on a worker thread), `autostart`.
 - `load_manifest(path)`, `start()`, `stop()`, `set_focus_position(local_pos)`, `clear_focus()`, `is_settled()`,
-  `get_loaded_ids()`, `get_chunk_node(id)`, `get_stats()`, `load_all_blocking()`.
+  `get_loaded_ids()` (manifest chunks), `get_chunk_node(id)`, `get_stats()`, `load_all_blocking()`.
 - Signals `chunk_loaded(id)`, `chunk_unloaded(id)`, `settled()`.
+
+### Worlds built from code: generator sources
+
+A world that code builds (an endless or procedural world, terrain regions) has no scene to cut into chunks. A
+generator source streams it with the same focus, prediction, radii, `max_concurrent_loads` and `frame_budget_ms`
+as the manifest; a streamer can have a manifest, sources, or both.
+
+```gdscript
+@onready var streamer: GOStreamer = $Terrain   # a GOStreamer node; manifest_path may stay empty
+
+func _ready() -> void:
+	streamer.register_source(&"terrain", 64.0, _build_cell, _release_cell, {"load_radius": 256.0})
+
+# Runs on a worker thread: make new nodes and resources, never touch the scene tree.
+func _build_cell(cell: Vector3i) -> Node:
+	var root := Node3D.new()
+	var ground := MeshInstance3D.new()
+	ground.mesh = make_terrain_mesh(cell)   # in cell coordinates: 0..64 on x and z
+	root.add_child(ground)
+	return root                             # null: nothing in this cell
+
+# Main thread, once for every build, when the cell goes. Return true to keep the node (a pool).
+func _release_cell(cell: Vector3i, node: Node) -> bool:
+	return false
+```
+
+- `register_source(name, cell_size, build, release = Callable(), options = {}) -> bool`, `unregister_source(name)`,
+  `get_cell_node(name, cell)`, `get_loaded_cells(name)`. Signals `cell_loaded(source, cell)` and
+  `cell_unloaded(source, cell)`; `chunk_loaded` and `chunk_unloaded` fire too, with the id `<name>_<x>_<y>_<z>`
+  (also the node's name, and what `get_chunk_node` takes).
+- Cell `(x, y, z)` spans `Vector3(x, y, z) * cell_size` to that plus `cell_size`, in the streamer's local space. The
+  streamer moves the node `build` returns to the cell's corner (`options.place`, default true), so `build` works in
+  cell coordinates: small numbers, full precision at any distance.
+- `build(cell: Vector3i) -> Node` runs on a WorkerThreadPool task (`options.threaded`, default true; false: on the
+  main thread, one cell per frame). It must not touch the scene tree: no `get_tree()`, no nodes that are in the tree,
+  no `add_child` to them, no signals into them. Creating nodes, meshes, materials and shapes and giving the new nodes
+  children is fine. The root's children are attached a slice per frame within `frame_budget_ms` (a root with a
+  script of its own comes in whole), and taken apart a slice per frame when the cell goes.
+- `release(cell: Vector3i, node: Node) -> bool` is called on the main thread once for every build that ran, when
+  its cell goes, also for an empty cell (node null) and for a cell that went out of range before it arrived. Return
+  true to keep the node (a pool: it leaves the tree in one go and is yours); anything else and the streamer frees it.
+  It is not called when the streamer itself is freed.
+- `options`: `load_radius` (default: the streamer's `load_radius`, else three cells), `unload_radius` (default: one
+  cell more), `y_min` and `y_max` (rows of cells, default 0 and 0: one row, and distance is measured on the ground
+  plane, so the height of the camera does not count; with more rows it is measured in 3D), `threaded`, `place`.
+  Registering a name again replaces that source (its cells are released first).
+- Keep `load_radius / cell_size` small (under about 20): the cells around the focus and around the point ahead are
+  looked at again each time either moves a quarter cell.
+
+## GOOrigin
+
+Positions are 32-bit floats: 8 km from the origin the smallest step is about a millimetre and shadows, physics and
+animation start to jitter. GOOrigin keeps the camera near 0,0,0 without a double-precision build of Godot. Add it as
+a child of the world scene's root (`optimizer_fix {fix: "origin"}` does that):
+
+```gdscript
+var origin := preload("res://addons/gameoptimizer/go_origin.gd").new()   # or GOOrigin.new()
+origin.threshold = 2000.0
+world_root.add_child(origin)
+origin.origin_shifted.connect(_on_origin_shifted)
+
+func _on_origin_shifted(offset: Vector3) -> void:
+	for index in waypoints.size():
+		waypoints[index] -= offset   # world positions the game keeps itself
+```
+
+When the focus (`focus`, empty: the current Camera3D) is farther than `threshold` from the origin, the world moves
+back by the focus position, rounded to whole `cell_size` on each axis (half a cell rounds toward zero; not on Y unless
+`vertical` is on), in one physics frame, and `origin_shifted(offset)` is emitted.
+
+- What moves: the parent's Node3D children, also the Node3D children of plain `Node` containers among them
+  (`auto_roots`), nodes in the group `go_origin`, and nodes given to `register_root(node)`. A node in the group
+  `go_origin_skip` stays where it is. A node that moves with one of those (below it) is not moved twice.
+- GOStreamer nodes (the group `go_origin_shift`: any node there with a `shift_origin(offset)` method) are told
+  instead of moved. Their chunks and cells move back with the world, the manifest and the cells keep their
+  coordinates (`GOStreamer.get_origin_offset()`), and nothing loads or unloads because of a shift. A streamer below a
+  root that moves (World/Level/Terrain) simply moves with it.
+- Rigid bodies (also vehicles and active ragdoll bones) keep their linear and angular velocity, read from the physics
+  server before the move and set again after it. Kinematic bodies (CharacterBody3D, AnimatableBody3D, frozen rigid
+  bodies) are placed, not moved: a moved kinematic body would get the jump as its velocity for one step and fling what
+  touches it. A rigid body that slept before the shift is put back to sleep on the next physics frame when it is still
+  at rest (Godot Physics wakes bodies it moves; Jolt does not). Works with Godot Physics and Jolt Physics.
+- A body, particle system, focus or camera that does not follow its root (a `top_level` projectile under a gun, a node
+  below a plain Node inside a root) is put in place itself, and so is an AnimatableBody3D root that syncs to physics
+  (it would put itself back). Any other node that does not follow (a `top_level` mesh, a trail): add it to the group
+  `go_origin`.
+- World-space particles (`local_coords` off) keep their particles in world coordinates, so the ones in the air stay
+  behind: a GPUParticles3D or CPUParticles3D that keeps emitting starts its cycle again at its emitter; a one-shot or
+  stopped one is left to finish. A process material that inherits the emitter's velocity sees the jump for one frame.
+- NavigationAgent3D nodes that are on their way keep their target (`target_position` moves with the world). Navigation
+  regions move with their nodes; the map takes them on its next update.
+- `reset_physics_interpolation()` is called on everything that moved (physics interpolation, Godot 4.4+ in 3D).
+- `shader_global`: the name of a global shader uniform (vec3, Project Settings > Shader Globals) that GOOrigin keeps at
+  the sum of the shifts, so world-space shaders (triplanar textures, noise, water) can add it back.
+
+```gdscript
+origin.get_origin_offset()         # the sum of the shifts (global space)
+origin.world_position(p)           # a position now -> where it is in the world as if nothing had shifted (saves, network)
+origin.local_position(world_p)     # and back
+origin.check()                     # shift now when past the threshold (also what each physics frame does)
+origin.shift(Vector3(2048, 0, 0))  # shift by exactly this, now
+origin.get_roots()                 # what the next shift moves, and the streamers it tells
+origin.get_stats()                 # shifts, offset, last_shift_ms, max_shift_ms, last: what the last shift handled
+```
+
+- Exports: `threshold` (2000 m), `cell_size` (64 m; 0: the exact focus position), `focus`, `vertical` (off: only X
+  and Z move and only the distance on the ground plane counts, so heights stay what they were: sea level, height fog,
+  scripts that compare `position.y` with a fixed height; on: Y shifts too, for flight and space), `auto_roots` (on),
+  `enabled` (on: checked every physics frame), `shader_global`.
+- Keep `threshold` well above `cell_size`. Positions the game keeps itself (waypoints, spawn points, saved games,
+  network state, AI targets in script variables) are the game's: move them in `origin_shifted`, or keep them as world
+  positions through `world_position()` / `local_position()`.
+- An animation that sets the position of a root itself puts it back where it was: animate a child of the root instead.
+  Soft bodies and baked lightmaps are not moved specially.
 
 ## GOSpawnQueue
 
