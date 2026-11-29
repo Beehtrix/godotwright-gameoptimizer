@@ -1,0 +1,41 @@
+name: Release
+
+# When a version tag like v0.3.0 is pushed, create the GitHub release with the notes for that version from
+# CHANGELOG.md. A release made on the website (which also makes the tag) gets its notes filled in the same way.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: GitHub release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Notes for this version from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$(node -p "require('./package.json').version")" != "$version" ]; then
+            echo "package.json is not at version $version"
+            exit 1
+          fi
+          awk -v v="$version" '/^## /{ printing = ($2 == v) } printing' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "CHANGELOG.md has no section for version $version"
+            exit 1
+          fi
+      - name: Create the release, or fill in the notes of one made on the website
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+          fi
