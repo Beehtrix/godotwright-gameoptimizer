@@ -11,7 +11,7 @@ path is an error, never another godot on the PATH).
 
 ## Tools
 
-- optimizer_status: where the project stands in the loop (Godot, runtime kit, journal, runs, baseline) and the next call, ready to make: a run after a fix repeats the baseline's scene, mode, renderer, resolution, tier and headless, and it says keep only on "improvement, picture unchanged". baseline names the baseline run (default: "baseline" or a run whose label ends in it, such as fly-baseline: the one the newest run was measured like). Reads files only.
+- optimizer_status: where the project stands in the loop (Godot, runtime kit, journal, runs, baseline) and the next call, ready to make: a run after a fix repeats the baseline's launched scene, mode, route, time step, renderer, resolution, tier and headless, and it says keep only on "improvement, picture unchanged". baseline names the baseline run (default: "baseline" or a run whose label ends in it, such as fly-baseline: the one the newest run was measured like). Reads files only.
 - optimizer_audit: findings with evidence and a plan of fixes. target: desktop | mobile | web | steamdeck | vr. Optional cell_size (metres) for the cost map. No Godot needed.
 - optimizer_costmap: predicted triangles and draw calls per world cell, hotspots, a benchmark route.
 - optimizer_census: run the game (project or .pck), count the live tree, findings for worlds built from code.

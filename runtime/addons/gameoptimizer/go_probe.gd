@@ -770,7 +770,14 @@ func _finish() -> void:
 			origin_report["path"] = str((_origin as Node).get_path())
 			origin = origin_report
 	var version := Engine.get_version_info()
+	# The visible rect is the base size under stretch mode canvas_items or viewport, whatever the window: the window
+	# itself (its client area) is recorded beside it, so two runs at other window sizes are told apart. A headless
+	# DisplayServer has no window (its size is 0x0).
 	var size := get_viewport().get_visible_rect().size
+	var window_size := DisplayServer.window_get_size()
+	var window: Variant = null
+	if window_size.x > 0 and window_size.y > 0:
+		window = [window_size.x, window_size.y]
 	var scene := get_tree().current_scene
 	var quality := get_node_or_null(^"/root/GOQuality")
 	var report := {
@@ -779,6 +786,7 @@ func _finish() -> void:
 		"renderer": _detect_rendering_method(),
 		"adapter": RenderingServer.get_video_adapter_name(),
 		"resolution": [int(size.x), int(size.y)],
+		"window": window,
 		"scaling_3d_scale": get_viewport().scaling_3d_scale,
 		"scene": scene.scene_file_path if scene != null else "",
 		"tier": str(quality.call(&"get_tier")) if quality != null else "",

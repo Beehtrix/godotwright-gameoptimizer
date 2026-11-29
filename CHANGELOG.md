@@ -180,9 +180,11 @@ worlds built from code. Installs as a Claude Code plugin or a Gemini CLI extensi
     - `optimizer_status` keeps a fix only on "improvement, picture unchanged". On "mixed" or "more hitches" it
       points at the hitches and the undo id, on "picture not compared" it asks for a picture check, on "no
       measurable change" it suggests `optimizer_undo`. Before, it said "Keep <fix>" after all of these.
-    - The run `optimizer_status` suggests after a fix repeats the baseline's scene, mode, renderer, resolution,
-      quality tier, headless setting and `godot` binary; a run measured differently is measured again, not judged.
-      It finds the `fly-baseline` and `mobile-baseline` runs the MCP prompts make, and takes a `baseline` input.
+    - The run `optimizer_status` suggests after a fix repeats how the baseline was started: the scene bench
+      launched (not the level a boot scene changed to), its route file, time step, renderer, `--resolution`, tier,
+      headless setting and `godot` binary. A run measured differently is measured again, not judged; bench reports
+      record `launched_scene`, `requested_resolution` and the real window size. It finds the `fly-baseline` and
+      `mobile-baseline` runs the MCP prompts make, and takes a `baseline` input.
     - `undo abc`, `undo 1.5` and `undo -1` inside a project are errors and undo nothing; a lone argument is the
       project only when it is a folder that exists. A refused undo is an error (exit 2, `isError`) with its reason;
       `--force` overrides only the edited-files refusal, as the README now says. The one-argument form keeps

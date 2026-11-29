@@ -350,10 +350,18 @@ function buildGodotTree(g, v) {
   }
   // ---- names: _parse_scenes reserves Skeleton3D, _assign_node_names names the rest ----
   const unique = new Set(["Skeleton3D"]);
+  // The names only ever join a set, so every counter below the last one a base name took is still taken: resuming
+  // from it gives the names a probe from 2 gives, without going over the same names again for every node (a file
+  // with 20k nodes named Tree, or unnamed, is linear and not quadratic).
+  const next = new Map();
   const gen = (raw) => {
     const s = validateNodeName(raw);
     let u = s;
-    for (let k = 2; unique.has(u); k++) u = s + k;
+    if (unique.has(u)) {
+      let k = next.get(s) ?? 2;
+      for (u = s + k; unique.has(u); ) u = s + ++k;
+      next.set(s, k + 1);
+    }
     unique.add(u);
     return u;
   };
@@ -370,10 +378,17 @@ function buildGodotTree(g, v) {
   }
   // Bones: SkinTool::_create_skeletons, depth first from the sorted roots, unique against the node names.
   const nodeNames = new Set(unique);
+  const boneNext = new WeakMap(); // per set of names, as next above
   const genBone = (set, raw) => {
     const s = String(raw).replace(/[:/]/g, "_") || "bone";
     let u = s;
-    for (let k = 2; set.has(u); k++) u = `${s}_${k}`;
+    if (set.has(u)) {
+      if (!boneNext.has(set)) boneNext.set(set, new Map());
+      const at = boneNext.get(set);
+      let k = at.get(s) ?? 2;
+      for (u = `${s}_${k}`; set.has(u); ) u = `${s}_${++k}`;
+      at.set(s, k + 1);
+    }
     set.add(u);
     return u;
   };
@@ -528,8 +543,10 @@ function buildGodotTree(g, v) {
   const gen2 = v === 2 ? generate : generateCompat;
   let rootLocal = IDENTITY;
   if (g.singleRoot) {
-    // GODOT_single_root: node 0 is the scene's root.
-    rootLocal = N[0].matrix;
+    // GODOT_single_root: node 0 is the scene's root. Only _generate_scene_node (version 2) gives the root its glTF
+    // transform; Godot 4.3 and 4.4, and _generate_scene_node_compat_4pt4 from 4.5 (versions 0 and 1), set a node's
+    // transform only when it has a parent, so the root stays at identity there.
+    rootLocal = v === 2 ? N[0].matrix : IDENTITY;
     if (N[0].mesh >= 0) {
       root.kind = "mesh";
       root.mesh = N[0].mesh;

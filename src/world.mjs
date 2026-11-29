@@ -553,11 +553,16 @@ export class World {
    * before the option existed means version 0 to Godot 4.3 to 4.5 (handle_compatibility_options); a new import gets
    * the default (1 before Godot 4.5, 2 from it).
    */
+  /** The project's engine version as major * 100 + minor (config/features), 407 when unknown. */
+  engineAt() {
+    const m = /^(\d+)\.(\d+)/.exec(this.project.engineVersion ?? "");
+    return m ? Number(m[1]) * 100 + Number(m[2]) : 407;
+  }
+
   namingVersion(imp) {
     const v = imp?.param("gltf/naming_version");
     if (typeof v === "number") return v;
-    const m = /^(\d+)\.(\d+)/.exec(this.project.engineVersion ?? "");
-    const at = m ? Number(m[1]) * 100 + Number(m[2]) : 407;
+    const at = this.engineAt();
     if (imp && at < 406) return 0;
     return at < 405 ? 1 : 2;
   }
@@ -580,9 +585,14 @@ export class World {
     const model = readModel(this.project.abs(target));
     const imp = this.project.importOf(target);
     const param = (k) => imp?.param(k);
-    const tree = godotTree(model, this.namingVersion(imp));
+    const version = this.namingVersion(imp);
+    const tree = godotTree(model, version);
+    // KHR_node_visibility: Godot 4.3 and 4.4 do not read it. In 4.5 only _generate_scene_node_compat_4pt4 (naming
+    // versions 0 and 1) calls set_visible with it; from 4.6 both paths do.
+    const at = this.engineAt();
+    const khrVisibility = at >= 406 || (at === 405 && (version === 0 || version === 1));
     const root = { name: "", kind: tree.rootMesh ? "mesh" : "root", mesh: tree.rootMesh?.mesh ?? -1, skinned: !!tree.rootMesh?.skinned, local: tree.rootLocal, visible: true, children: [], up: null };
-    const all = tree.nodes.map((x) => ({ name: x.name, kind: x.kind, mesh: x.mesh, skinned: x.skinned, local: x.local, visible: x.visible, children: [], up: null }));
+    const all = tree.nodes.map((x) => ({ name: x.name, kind: x.kind, mesh: x.mesh, skinned: x.skinned, local: x.local, visible: khrVisibility ? x.visible : true, children: [], up: null }));
     tree.nodes.forEach((x, i) => {
       const p = x.parent < 0 ? root : all[x.parent];
       all[i].up = p;
@@ -602,53 +612,85 @@ export class World {
         scale(root);
       } else root.local = [...root.local.slice(0, 9).map((v) => v * rs), ...root.local.slice(9)]; // Node3D.scale(): the basis only
     }
-    // _pre_fix_node: children first, then the node.
-    const remove = (x) => x.up.children.splice(x.up.children.indexOf(x), 1);
-    const wrap = (x, kind, name) => {
+    // _pre_fix_node: children first, then the node. `slot` is where the node sits among its parent's children (so a
+    // removal or a body does not search for it), and `names` counts each parent's child names, made the first time
+    // a rename asks (Node::has_node is a lookup, not a scan: a model with 20k Wall<i>-col meshes stays linear).
+    const names = new Map();
+    const count = (parent, name, d) => {
+      const c = names.get(parent);
+      if (c) c.set(name, (c.get(name) ?? 0) + d);
+    };
+    const rename = (x, name) => {
+      count(x.up, x.name, -1);
+      x.name = name;
+      count(x.up, name, 1);
+    };
+    const indexIn = (x, slot) => (x.up.children[slot] === x ? slot : x.up.children.indexOf(x));
+    const remove = (x, slot) => {
+      count(x.up, x.name, -1);
+      x.up.children.splice(indexIn(x, slot), 1);
+    };
+    const wrap = (x, kind, name, slot) => {
       // replace_by: the body takes the node's place, transform and children, and the node goes under it.
       const body = { name, kind, mesh: -1, skinned: false, local: x.local, visible: true, children: [...x.children, x], up: x.up };
-      x.up.children[x.up.children.indexOf(x)] = body;
+      x.up.children[indexIn(x, slot)] = body;
+      count(x.up, x.name, -1);
+      count(x.up, name, 1);
       for (const c of body.children) c.up = body;
+      names.delete(x);
       x.children = [];
       x.local = IDENTITY;
     };
-    const sibling = (x, name) => x.up.children.some((c) => c.name === name);
+    const sibling = (x, name) => {
+      let c = names.get(x.up);
+      if (!c) {
+        names.set(x.up, (c = new Map()));
+        for (const y of x.up.children) c.set(y.name, (c.get(y.name) ?? 0) + 1);
+      }
+      return (c.get(name) ?? 0) > 0;
+    };
     const useNames = param("nodes/use_name_suffixes") !== false;
     const useTypes = param("nodes/use_node_type_suffixes") !== false;
-    const preFix = (x) => {
-      for (let i = 0; i < x.children.length; ) if (preFix(x.children[i])) i++;
+    const preFix = (x, slot) => {
+      for (let i = 0; i < x.children.length; ) if (preFix(x.children[i], i)) i++;
       if (x === root) return true;
       const name = x.name;
       const mesh = x.kind === "mesh";
       if (testSuffix(name, "noimp")) {
-        remove(x);
+        remove(x, slot);
         return false;
       }
       if (!useTypes) return true;
       if (testSuffix(name, "colonly") || testSuffix(name, "convcolonly")) {
         const fixed = fixSuffix(name, testSuffix(name, "colonly") ? "colonly" : "convcolonly");
         if (fixed === "") {
-          remove(x);
+          remove(x, slot);
           return false;
         }
-        if (mesh) Object.assign(x, { kind: "body", mesh: -1, name: fixed });
-      } else if (testSuffix(name, "rigid") && mesh) wrap(x, "body", fixSuffix(name, "rigid_body"));
+        if (mesh) {
+          Object.assign(x, { kind: "body", mesh: -1 });
+          rename(x, fixed);
+        }
+      } else if (testSuffix(name, "rigid") && mesh) wrap(x, "body", fixSuffix(name, "rigid_body"), slot);
       else if ((testSuffix(name, "col") || testSuffix(name, "convcol")) && mesh) {
         const fixed = fixSuffix(name, testSuffix(name, "col") ? "col" : "convcol");
-        if (fixed && !sibling(x, fixed)) x.name = fixed;
-      } else if (testSuffix(name, "navmesh") && mesh) Object.assign(x, { kind: "navigation", mesh: -1, name: fixSuffix(name, "navmesh") });
+        if (fixed && !sibling(x, fixed)) rename(x, fixed);
+      } else if (testSuffix(name, "navmesh") && mesh) {
+        Object.assign(x, { kind: "navigation", mesh: -1 });
+        rename(x, fixSuffix(name, "navmesh"));
+      }
       else if (testSuffix(name, "occ") || testSuffix(name, "occonly")) {
         if (mesh && testSuffix(name, "occ")) {
           const fixed = fixSuffix(name, "occ");
-          if (fixed && !sibling(x, fixed)) x.name = fixed;
+          if (fixed && !sibling(x, fixed)) rename(x, fixed);
         } else if (mesh) {
-          remove(x);
+          remove(x, slot);
           return false;
         }
       } else if (testSuffix(name, "vehicle") || testSuffix(name, "wheel")) {
         const fixed = fixSuffix(name, testSuffix(name, "vehicle") ? "vehicle" : "wheel");
-        wrap(x, "body", fixed);
-        x.name = fixed;
+        wrap(x, "body", fixed, slot);
+        rename(x, fixed);
       }
       return true;
     };
@@ -656,11 +698,11 @@ export class World {
     // _post_fix_node: per-node settings of the import, by the node's path after the renames.
     const sub = param("_subresources");
     const settings = sub && typeof sub === "object" && !sub.$ && sub.nodes && typeof sub.nodes === "object" ? sub.nodes : {};
-    const postFix = (x, path) => {
-      for (let i = 0; i < x.children.length; ) if (postFix(x.children[i], path ? `${path}/${x.children[i].name}` : x.children[i].name)) i++;
+    const postFix = (x, path, slot) => {
+      for (let i = 0; i < x.children.length; ) if (postFix(x.children[i], path ? `${path}/${x.children[i].name}` : x.children[i].name, i)) i++;
       const set = settings[`PATH:${path || "."}`];
       if (x !== root && set && (set["import/skip_import"] === true || set["import/skip_import"] === 1)) {
-        remove(x);
+        remove(x, slot);
         return false;
       }
       if (set && x.kind === "mesh") x.settings = set;
@@ -767,7 +809,9 @@ export class World {
       const local = own !== undefined ? toTransform(own) : e.local;
       const wt = local === IDENTITY ? pt : mulTransform(pt, local);
       if (finiteTransform(pt) && !finiteTransform(wt)) bad(here ? `${here}/${e.path}` : e.path, own !== undefined ? this.ownerOf(own, base.scene, null).path : target);
-      const visible = (e.parent < 0 ? base.visible : shown[e.parent]) && e.visible && get(e.path, "visible") !== false;
+      // A saved visible decides both ways: it is set on the node after the importer's set_visible.
+      const ownVisible = get(e.path, "visible");
+      const visible = (e.parent < 0 ? base.visible : shown[e.parent]) && (ownVisible !== undefined ? ownVisible !== false : e.visible);
       worlds[k] = wt;
       shown[k] = visible;
       nodes.set(e.path, { t: wt, visible, model: true });

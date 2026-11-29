@@ -1,7 +1,7 @@
 // optimizer_status: where a project stands in the loop (audit, baseline, fix, measure, keep or undo) and the one
 // call to make next. Reads files only; with probe_godot it also asks the Godot binary for its version.
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { join, dirname, relative } from "node:path";
+import { join, dirname, relative, resolve, basename } from "node:path";
 import { Project } from "../project.mjs";
 import { findGodot, runProcess, compare } from "../bench.mjs";
 import { journalEntries, Transaction } from "../journal.mjs";
@@ -192,21 +192,66 @@ function freeLabel(runs, base) {
 
 const RENDERERS = ["forward_plus", "mobile", "gl_compatibility"];
 const sceneOf = (project, r) => (typeof r?.scene === "string" && r.scene ? project.rel(r.scene) : null);
+const routeMode = (r) => r?.mode === "stations" || r?.mode === "fly";
+/**
+ * The scene a run launched. Bench saves it (launched_scene); the probe's scene is the one the game ended in, which
+ * after a boot or loading scene is another. An older report without it: the probe's scene when the run had a route
+ * (a scene with no route of its own, such as a boot scene, cannot tell), else unknown (null).
+ */
+const launchedOf = (project, r) => (typeof r?.launched_scene === "string" && r.launched_scene ? project.rel(r.launched_scene) : routeMode(r) ? sceneOf(project, r) : null);
+const sizeOf = (v) => (Array.isArray(v) && v.length === 2 && v.every((n) => Number.isInteger(n) && n > 0) ? `${v[0]}x${v[1]}` : null);
+/** The game time per frame of a run as bench ran it: a frame rate, 0 for real time (60 when not recorded). */
+const fixedFpsOf = (r) => {
+  const f = r?.display?.fixed_fps;
+  return typeof f === "number" ? (f > 0 ? f : 0) : 60;
+};
+const stateDir = (project) => join(project.root, ".gameoptimizer");
+/**
+ * A run's route as a path relative to the project, with the <mode>- copy bench makes in .gameoptimizer/routes
+ * named as its source there (the stations are the same; the mode is compared on its own). Null without one.
+ */
+function routeKey(project, file) {
+  if (typeof file !== "string" || !file) return null;
+  const abs = resolve(project.root, file);
+  const routes = join(stateDir(project), "routes");
+  const name = dirname(abs) === routes ? basename(abs).replace(/^(stations|fly)-/, "") : null;
+  return relative(project.root, name ? join(routes, name) : abs).replace(/\\/g, "/");
+}
+
+/** The size of the window Godot opens without --resolution (main.cpp): window_*_override when above 0, else viewport_*. */
+function defaultWindow(project) {
+  const axis = (a, dflt) => {
+    const o = Number(project.setting(`display/window/size/window_${a}_override`) ?? 0);
+    return o > 0 ? o : Number(project.setting(`display/window/size/viewport_${a}`) ?? dflt);
+  };
+  return `${axis("width", 1152)}x${axis("height", 648)}`;
+}
 
 /**
- * The optimizer_bench inputs that measure like a baseline run: its scene (when not the main scene), mode, renderer
- * (when not the project's), resolution (when not the project's viewport size), quality tier and headless, as its
- * report records them. A run made with them is compared with the baseline like for like.
+ * The optimizer_bench inputs that measure like a baseline run: the scene it launched (when not the main scene),
+ * mode, route (when not the generated one of that scene), time step (when not 60 fps), renderer (when not the
+ * project's), the --resolution it asked for, quality tier and headless, as its report records them. A run made
+ * with them is compared with the baseline like for like.
  */
 function likeBaseline(project, r = {}) {
   const out = {};
-  const scene = sceneOf(project, r);
+  const scene = launchedOf(project, r);
   if (scene && scene !== project.mainScene) out.scene = scene;
   if (r.mode === "fly") out.mode = "fly";
+  const route = routeKey(project, r.route);
+  if (route && route !== routeKey(project, join(stateDir(project), "routes", String(scene ?? sceneOf(project, r) ?? "").replace(/[\/\\]/g, "__") + ".json"))) out.route = route;
+  if (fixedFpsOf(r) !== 60) out.fixed_fps = fixedFpsOf(r);
   if (RENDERERS.includes(r.renderer) && r.renderer !== project.renderer) out.renderer = r.renderer;
-  const size = [project.setting("display/window/size/viewport_width") ?? 1152, project.setting("display/window/size/viewport_height") ?? 648];
-  const res = r.resolution;
-  if (Array.isArray(res) && res.length === 2 && res.every((v) => Number.isInteger(v) && v > 0) && (res[0] !== size[0] || res[1] !== size[1])) out.resolution = `${res[0]}x${res[1]}`;
+  if ("requested_resolution" in r) {
+    // Bench saved what it asked for: repeat exactly that.
+    if (typeof r.requested_resolution === "string" && /^\d+x\d+$/.test(r.requested_resolution)) out.resolution = r.requested_resolution;
+  } else {
+    // An older report: the window it measured (the visible rect when the probe had no window size and nothing
+    // stretches it, so it is the window), passed on when Godot would not open that size by itself.
+    const stretched = ["canvas_items", "viewport"].includes(String(project.setting("display/window/stretch/mode") ?? "disabled"));
+    const size = sizeOf(r.window) ?? (stretched ? null : sizeOf(r.resolution));
+    if (size && size !== defaultWindow(project)) out.resolution = size;
+  }
   if (typeof r.tier === "string" && r.tier) out.tier = r.tier;
   if (r.display?.headless === true) out.headless = true;
   return out;
@@ -214,18 +259,30 @@ function likeBaseline(project, r = {}) {
 
 /**
  * How a run was set up differently from the baseline, in words (empty when alike): what optimizer_bench can set
- * (scene, mode, renderer, resolution, tier, headless). A tier only counts when both runs had one: the install fix
- * brings GOQuality, and with it a tier, into a game that had none.
+ * (scene, mode, route, time step, renderer, resolution and window size, tier, headless). A tier only counts when
+ * both runs had one: the install fix brings GOQuality, and with it a tier, into a game that had none.
  */
 function setupDiff(project, a, b) {
   const out = [];
   const pair = (what, x, y) => out.push(`${what} ${x} and ${y}`);
-  const [sa, sb] = [sceneOf(project, a), sceneOf(project, b)];
+  const [la, lb] = [launchedOf(project, a), launchedOf(project, b)];
+  const [sa, sb] = la && lb ? [la, lb] : [sceneOf(project, a), sceneOf(project, b)];
   if (sa && sb && sa !== sb) pair("scene", sa, sb);
-  // A baseline without a route ("scene") cannot be repeated by mode; compare's own warning still says so.
-  if ((a.mode === "stations" || a.mode === "fly") && b.mode && a.mode !== b.mode) pair("mode", a.mode, b.mode);
+  // A run with a route against one without measured different things (compare warns too). One exception: both
+  // launched the same scene, which had no route for the baseline and has one now. Measuring again cannot repeat
+  // that, so it is not asked for; compare's own warning still says so.
+  const sameLaunch = typeof a.launched_scene === "string" && typeof b.launched_scene === "string" && la === lb;
+  if (a.mode && b.mode && a.mode !== b.mode && !(a.mode === "scene" && sameLaunch)) pair("mode", a.mode, b.mode);
+  const [ra, rb] = [routeKey(project, a.route), routeKey(project, b.route)];
+  if (ra && rb && ra !== rb) pair("route", ra, rb);
+  const [fa, fb] = [fixedFpsOf(a), fixedFpsOf(b)];
+  const step = (f) => (f > 0 ? `fixed ${f} fps` : "real time");
+  if (fa !== fb) pair("time step", step(fa), step(fb));
   if (a.renderer && b.renderer && a.renderer !== b.renderer) pair("renderer", a.renderer, b.renderer);
   if (Array.isArray(a.resolution) && Array.isArray(b.resolution) && a.resolution.join("x") !== b.resolution.join("x")) pair("resolution", a.resolution.join("x"), b.resolution.join("x"));
+  // Under stretch mode canvas_items or viewport the resolution is the base size at any window size.
+  const [wa, wb] = [sizeOf(a.window), sizeOf(b.window)];
+  if (wa && wb && wa !== wb) pair("window size", wa, wb);
   if (a.tier && b.tier && a.tier !== b.tier) pair("tier", a.tier, b.tier);
   if (!!a.display?.headless !== !!b.display?.headless) out.push(a.display?.headless ? "the baseline ran headless" : "the run ran headless");
   return out;
@@ -396,7 +453,7 @@ export const TOOLS = [
     name: "optimizer_status",
     title: "Where the project stands in the loop",
     description:
-      "Where am I: the project (name, engine, renderer, main scene, target), whether Godot is found (probe_godot also runs it for its version), whether the runtime kit in addons/gameoptimizer is installed and the same as this optimizer's (files changed or missing, autoloads not registered), the GOWorldPolicy state, the fixes in the journal, the benchmark runs with p50, p99 and hitches, whether a baseline exists (the run labelled baseline or one whose label ends in it, such as fly-baseline: the one the newest run was measured like), whether .gameoptimizer is in .gitignore and the findings baseline (gameoptimizer.baseline.json) is not. Ends with next: the one call to make now, as a ready tool call with the reason: optimizer_bench baseline; after a fix optimizer_bench with the baseline's scene, mode, renderer, resolution, tier and headless, then optimizer_compare; it says keep only on improvement, picture unchanged; optimizer_undo on a regression or no measurable change, a look at the hitches (tune or undo) on mixed or more hitches, a check of the picture when it was not compared, and a new run when the last one was not measured like the baseline; optimizer_fix install for an old kit. Reads files only; call it at the start of a session or when unsure what comes next.",
+      "Where am I: the project (name, engine, renderer, main scene, target), whether Godot is found (probe_godot also runs it for its version), whether the runtime kit in addons/gameoptimizer is installed and the same as this optimizer's (files changed or missing, autoloads not registered), the GOWorldPolicy state, the fixes in the journal, the benchmark runs with p50, p99 and hitches, whether a baseline exists (the run labelled baseline or one whose label ends in it, such as fly-baseline: the one the newest run was measured like), whether .gameoptimizer is in .gitignore and the findings baseline (gameoptimizer.baseline.json) is not. Ends with next: the one call to make now, as a ready tool call with the reason: optimizer_bench baseline; after a fix optimizer_bench with the baseline's launched scene, mode, route, time step, renderer, resolution, tier and headless, then optimizer_compare; it says keep only on improvement, picture unchanged; optimizer_undo on a regression or no measurable change, a look at the hitches (tune or undo) on mixed or more hitches, a check of the picture when it was not compared, and a new run when the last one was not measured like the baseline; optimizer_fix install for an old kit. Reads files only; call it at the start of a session or when unsure what comes next.",
     inputSchema: {
       type: "object",
       properties: {

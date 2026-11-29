@@ -1,19 +1,11 @@
 // Command line: every tool as a command, JSON out with --json, readable text otherwise.
 import { TOOLS, toolByName, FIXES, validateArgs, applyDefaults } from "./tools.mjs";
-import { statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { OptimizerError } from "./project.mjs";
 import { fixCommand } from "./audit.mjs";
 
 import { VERSION } from "./version.mjs";
 export { VERSION };
-
-const isDir = (p) => {
-  try {
-    return statSync(p).isDirectory();
-  } catch {
-    return false;
-  }
-};
 
 const EXTRA = TOOLS.filter((t) => t.cli?.command);
 const EXTRA_HELP = EXTRA.map((t) => `  ${`${t.cli.command} ${(t.cli.positional ?? ["project"]).map((p) => (t.inputSchema.required ?? []).includes(p) ? `<${p}>` : `[${p}]`).join(" ")}`.padEnd(29)}${t.cli.summary ?? t.title}\n`).join("");
@@ -84,14 +76,15 @@ function parseArgs(argv, tool, command) {
   }
   if (command === "undo") {
     // `undo <project>` keeps working; otherwise the first positional is the journal id and must be a whole number
-    // (#22). A lone positional is the project only when it is a folder that exists and --project was not given:
-    // `undo abc`, `undo 1.5` or `undo -1` run inside a project must not fall back to the latest entry.
-    if (pos.length === 1 && !/^\d+$/.test(pos[0]) && args.project === undefined && isDir(pos[0])) {
+    // (#22). A lone positional is the project only when it is a path that exists (the project folder or a file in
+    // it, as everywhere else) and --project was not given: `undo abc`, `undo 1.5` or `undo -1` run inside a project
+    // must not fall back to the latest entry.
+    if (pos.length === 1 && !/^\d+$/.test(pos[0]) && args.project === undefined && existsSync(pos[0])) {
       args.project = pos[0];
     } else {
       if (pos.length > 2) throw new OptimizerError(`Unexpected argument "${pos[2]}".`);
       if (pos.length > 0) {
-        if (!/^\d+$/.test(pos[0])) throw new OptimizerError(`ID must be a whole number (a journal entry), got "${pos[0]}".`, pos.length === 1 ? "Nothing was undone. Usage: undo [id] [project]; the project is a folder that exists. --list shows the journal." : undefined);
+        if (!/^\d+$/.test(pos[0])) throw new OptimizerError(`ID must be a whole number (a journal entry), got "${pos[0]}".`, pos.length === 1 ? "Nothing was undone. Usage: undo [id] [project]; the project is a folder or a file in it that exists. --list shows the journal." : undefined);
         args.id = Number(pos[0]);
       }
       if (pos.length > 1) args.project = pos[1];

@@ -426,7 +426,10 @@ export async function bench(root, options = {}) {
     if (report.display && typeof report.display === "object") report.display.fixed_fps = fixedFps > 0 ? fixedFps : -1;
     report.bound = frameBound(report);
     const result = { label, file: out, scene, seconds: Math.round((Date.now() - started) / 100) / 10, route: routeFile, shots: existsSync(shotsDir) ? shotsDir : null, imported, errors: [...new Set(scriptErrors)].slice(0, 15), exit_leak_messages: exitLeaks, report };
-    writeFileSync(out, JSON.stringify({ ...report, label, route: routeFile, errors: result.errors }, null, 1));
+    // How the run was started, which the probe cannot see: the scene launched (a boot or loading scene can change
+    // to another before the end, and the probe reports the scene it ended in) and the --resolution asked for (null:
+    // the window the project opens). optimizer_status repeats them for the run after a fix.
+    writeFileSync(out, JSON.stringify({ ...report, label, route: routeFile, launched_scene: scene, requested_resolution: options.resolution ?? null, errors: result.errors }, null, 1));
     return result;
   } finally {
     process.removeListener("SIGINT", onSignal);
@@ -794,9 +797,13 @@ export function compare(project, baseLabel, newLabel, { noise = 5, visualLimit =
   const performance = worse > 0 && better === 0 ? "worse" : better > 0 && worse === 0 ? "better" : worse > 0 ? "mixed" : "same";
   const visual = !hasPictures ? "not compared" : worstVisual <= visualLimit ? "same" : "changed";
   const unseen = hasPictures ? null : whyNoPictures(a, b, baseLabel, newLabel, stations);
-  const sameSetup = a.renderer === b.renderer && JSON.stringify(a.resolution) === JSON.stringify(b.resolution) && a.adapter === b.adapter;
+  // The window size is compared too when both runs have one: under stretch mode canvas_items or viewport the
+  // resolution (the visible rect) is the base size at any window size.
+  const win = (r) => (Array.isArray(r.window) && r.window.length === 2 && r.window.every((v) => Number.isInteger(v) && v > 0) ? r.window.join("x") : null);
+  const sameWindow = !win(a) || !win(b) || win(a) === win(b);
+  const sameSetup = a.renderer === b.renderer && JSON.stringify(a.resolution) === JSON.stringify(b.resolution) && sameWindow && a.adapter === b.adapter;
   const warnings = [];
-  if (!sameSetup) warnings.push("The two runs differ in renderer, resolution or GPU: the numbers are not comparable.");
+  if (!sameSetup) warnings.push("The two runs differ in renderer, resolution, window size or GPU: the numbers are not comparable.");
   if (a.mode && b.mode && a.mode !== b.mode) warnings.push(`The two runs differ in mode (${a.mode} and ${b.mode}): they measured different things, so the numbers are not comparable. Measure again in the baseline's mode.`);
   if (/llvmpipe|lavapipe|swiftshader/i.test(String(b.adapter))) warnings.push("Software renderer: frame times show CPU-side and relative cost, not what a GPU will do. Draw calls, primitives, nodes and memory are exact.");
   if (unseen) warnings.push(`Picture not compared: ${unseen}. To check that the picture stayed the same, measure both runs in stations mode with a display (not headless).`);
