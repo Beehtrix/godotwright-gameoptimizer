@@ -5,6 +5,7 @@ import { parseSections, writeSections, makeSection } from "../godot/tscn.mjs";
 import { writeVariant } from "../godot/variant.mjs";
 import { recommendedSettings } from "../analyze/settings.mjs";
 import { textureInventory, importedSize } from "../analyze/textures.mjs";
+import { exportsDesktop } from "../analyze/targets.mjs";
 import { vramBytes } from "../godot/image.mjs";
 import { readModel } from "../godot/glb.mjs";
 
@@ -119,7 +120,8 @@ export function fixTextures(project, tx, { sizeLimit = 0 } = {}) {
     }
   }
   const settings = {};
-  if (done.length && project.setting("rendering/textures/vram_compression/import_s3tc_bptc") !== true) settings["rendering/textures/vram_compression/import_s3tc_bptc"] = true;
+  // Desktop textures need S3TC/BPTC imported; not a game whose export presets ship only ETC2/ASTC (settings/recommended agrees).
+  if (done.length && project.setting("rendering/textures/vram_compression/import_s3tc_bptc") !== true && exportsDesktop(project) !== false) settings["rendering/textures/vram_compression/import_s3tc_bptc"] = true;
   if (Object.keys(settings).length) tx.write("project.godot", editProjectSettings(tx.writes.get("project.godot") ?? project.text("project.godot"), settings));
   return { textures: done.length, vram_mb_before: Math.round(before / 104857.6) / 10, vram_mb_after: Math.round(after / 104857.6) / 10, files: done.slice(0, 40), next: done.length ? "Re-import: `godot --headless --path <project> --import` (optimizer_bench does it for you)." : undefined };
 }

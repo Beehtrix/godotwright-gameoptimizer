@@ -83,12 +83,15 @@ Node 20 or newer, ESM, zero runtime dependencies, no build step: `npx github:...
   in one of these, then into `README.md`, `llms.txt`, `skills/gameoptimizer/SKILL.md`, the plugin's skills and a
   test (`test/install.test.mjs` checks that the agent docs name only tools, inputs, fixes and topics that exist).
 - `src/godot/`: readers without I/O policy: `variant.mjs` (Variant text and transform math), `tscn.mjs` (lossless
-  sections of .tscn, .tres, project.godot, .import), `glb.mjs` (glTF), `image.mjs` (image headers, VRAM estimate),
+  sections of .tscn, .tres, project.godot, .import), `glb.mjs` (glTF, and the node tree with the names Godot's
+  importer gives it: `godotTree`), `image.mjs` (image headers, VRAM estimate),
   `gdscript.mjs` (functions, loops and continuation lines by indentation).
 - `src/project.mjs`: the project's files as Godot's editor scans them (no hidden entries, links followed), settings,
   import files, uid and ext_resource path resolution (`resolveExt(attrs, fromFile)`), the scenes the partition fix
   wrote (`streamedScenes()`); a Godot 3 project is refused. `src/world.mjs`: the world model (scenes flattened into
-  objects with world transforms, boxes, triangles, surfaces). `src/costmap.mjs`: cost per cell, hotspots, route.
+  objects with world transforms, boxes, triangles, surfaces; a glTF model as the scene importer makes it, with its
+  root scale, name suffixes and skip_import: `importedModel`; nodes with a nan or inf transform: `nonFiniteFinding`).
+  `src/costmap.mjs`: cost per cell, hotspots, route.
 - `src/analyze/`: the rules. `world`, `textures`, `settings`, `scripts` and `shaders` run per scene or file; the
   families `audio`, `materials`, `environment`, `canvas` (2D), `physics` (also navigation, animation and physics
   feel), `loadtime`, `targets`, `runtime` and `export` each get `(project, ctx)` and may export their own `EXPLAIN`

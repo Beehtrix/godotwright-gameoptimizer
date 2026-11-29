@@ -135,8 +135,9 @@ test("status: with Godot found and no baseline, the next call measures the basel
     assert.equal(s.godot.version, "4.4.1.stable.official.49a5bc7b6");
     assert.ok(s.notes.some((n) => /older than the 4\.7/.test(n)), "a Godot older than the project is pointed out");
     assert.equal(s.next.tool, "optimizer_bench");
-    assert.deepEqual(s.next.args, { project: s.project.root, label: "baseline" });
-    assert.equal(s.next.cli, `gameoptimizer bench ${s.project.root} --label baseline`);
+    // The binary status was given goes into the bench call, so the call runs where status found Godot.
+    assert.deepEqual(s.next.args, { project: s.project.root, label: "baseline", godot });
+    assert.equal(s.next.cli, `gameoptimizer bench ${s.project.root} --label baseline --godot ${godot}`);
     // Without the probe the binary is not started.
     const quiet = await call("optimizer_status", { project: d.dir, godot });
     assert.equal(quiet.godot.version, undefined);
@@ -221,8 +222,9 @@ test("status: runs and fixes decide the next call (measure, compare, undo, next 
     assert.deepEqual(s.next.then, { tool: "optimizer_compare", args: { project: s.project.root, baseline: "baseline", run: "after-ranges" } });
     assert.match(s.next.why, /Godot/, "says that measuring needs Godot");
 
-    // Measured and faster: keep it, next step of the plan.
-    fakeRun(d.dir, "after-ranges", { p50: 7, p99: 14, secondsAgo: -5 });
+    // Measured and faster, the picture the same: keep it, next step of the plan.
+    fakeRun(d.dir, "baseline", { p50: 10, shade: 100, secondsAgo: 300 });
+    fakeRun(d.dir, "after-ranges", { p50: 7, p99: 14, shade: 100, secondsAgo: -5 });
     s = await withoutGodot(() => call("optimizer_status", { project: d.dir }));
     assert.equal(s.last_compare.run, "after-ranges");
     assert.equal(s.last_compare.performance, "better");

@@ -124,7 +124,7 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
   const instanceOf = (s) => {
     const id = refId(s.attrs.instance);
     const ext = id === null ? null : file.ext.get(id);
-    const target = ext ? project.resolveExt(ext.attrs) : null;
+    const target = ext ? project.resolveExt(ext.attrs, scene) : null;
     return target && /\.tscn$/i.test(target) ? target : null;
   };
   // How many levels above its root the NodePaths inside an instanced scene reach (0: they stay inside it).
@@ -200,6 +200,19 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
     if (before !== undefined && before !== content) throw new Error(`partition: two different files would be written to ${path}`);
     tx.write(path, content);
   };
+  /**
+   * An [ext_resource] header of `owner` (a res-relative path) for a file this fix writes in another folder. Godot reads
+   * a path without a scheme that is not absolute from the folder of the file that names it (ResourceLoaderText), so a
+   * relative path is written as the res:// path it means there; type, uid and id stay as they are.
+   */
+  const extHeader = (sec, owner) => {
+    const p = sec.attrs.path;
+    // String::is_absolute_path: starts with / or \, or holds :/ or :\ (a scheme or a drive letter).
+    if (typeof p !== "string" || !p || /^[/\\]|:[/\\]/.test(p)) return sec.header();
+    const at = project.resolvePath(p, owner);
+    if (at === ".." || at.startsWith("../")) return sec.header(); // outside the project: no res:// path names it
+    return makeSection("ext_resource", { ...sec.attrs, path: `res://${at}` }).header();
+  };
   // Names are compared in lower case: a case-insensitive file system (Windows, macOS) folds "Rock" and "rock" into
   // one file. What an earlier partition left in the chunk folder counts too.
   const onDisk = new Map();
@@ -218,8 +231,9 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
     }
   };
 
-  // A sub-resource that more than one chunk uses becomes a file of its own, so the chunks share one copy (and the
-  // renderer can still batch across chunks). One that a single chunk uses is written into that chunk.
+  // A sub-resource that more than one chunk uses (or a chunk and the world scene, see below) becomes a file of its
+  // own, so they share one copy (and the renderer can still batch across chunks). One that a single chunk uses is
+  // written into that chunk.
   const useCount = new Map();
   const closure = (ids) => {
     const out = new Set();
@@ -256,7 +270,7 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
         for (const e of refsIn(file.sub.get(d)).ext) exts.add(e);
       }
     }
-    for (const e of exts) if (file.ext.get(e)) extLines.push(file.ext.get(e).header());
+    for (const e of exts) if (file.ext.get(e)) extLines.push(extHeader(file.ext.get(e), scene));
     const swap = (t) => t.replace(/SubResource\("([^"]+)"\)/g, (m, sid) => (swapId.has(sid) ? `ExtResource("${swapId.get(sid)}")` : m));
     const lines = [`[gd_resource type="${sub.attrs.type}" load_steps=${inline.length + extLines.length + 1} format=3]`, ""];
     if (extLines.length) lines.push(...extLines, "");
@@ -292,7 +306,7 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
     };
     visit(sub);
     const lines = [`[gd_resource type="${sub.attrs.type}" load_steps=${deps.length + exts.size + 1} format=3]`, ""];
-    for (const e of exts) if (f.ext.get(e)) lines.push(f.ext.get(e).header());
+    for (const e of exts) if (f.ext.get(e)) lines.push(extHeader(f.ext.get(e), scenePath));
     if (exts.size) lines.push("");
     for (const x of deps) lines.push(x.header(), ...x.props.map((p) => `${p.key} = ${p.raw}`), "");
     lines.push("[resource]", ...sub.props.map((p) => `${p.key} = ${p.raw}`), "");
@@ -451,6 +465,18 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
   }
   plans.sort((a, b) => containers.indexOf(a.c) - containers.indexOf(b.c));
   for (const id of closure(proxyRefs)) useCount.set(id, (useCount.get(id) ?? 0) + 2);
+  // What stays in the world scene counts as one more user. A sub-resource that the world and a chunk both use is one
+  // object while they are one scene (SceneState::instantiate hands every node the same Ref), so it goes to the shared
+  // folder and the world loads that file too, instead of keeping a copy of its own. One with resource_local_to_scene
+  // is duplicated for every scene that is instantiated anyway: the world adds no use for it, only for what it holds.
+  const movedSections = new Set(plans.flatMap((p) => [...p.cells.values()].flatMap((e) => e.nodes.map((n) => n.section))));
+  const worldDirect = new Set();
+  for (const s of file.sections) {
+    if (s.tag === "ext_resource" || s.tag === "sub_resource" || movedSections.has(s)) continue;
+    for (const x of refsIn(s).sub) worldDirect.add(x);
+  }
+  const worldSubs = closure(worldDirect);
+  for (const id of worldSubs) if (file.sub.get(id).get("resource_local_to_scene") !== true) useCount.set(id, (useCount.get(id) ?? 0) + 1);
   let standInScenes = 0;
   // One folder and manifest per container. Names that come out the same ("Trees 1" and "Trees_1", or two names in a
   // script other than Latin), also on a case-insensitive file system, get _2, _3...; a container whose name needs no
@@ -504,7 +530,7 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
       }
       // A shared resource's own dependencies live in its file, not here.
       const inlineIds = new Set(inline.map((x) => String(x.attrs.id)));
-      for (const x of exts) if (file.ext.get(x)) extLines.push(file.ext.get(x).header());
+      for (const x of exts) if (file.ext.get(x)) extLines.push(extHeader(file.ext.get(x), scene));
       const swap = (t) => t.replace(/SubResource\("([^"]+)"\)/g, (m, sid) => (swapId.has(sid) ? `ExtResource("${swapId.get(sid)}")` : m));
       const lines = [`[gd_scene load_steps=${extLines.length + inline.length + 1} format=3]`, ""];
       if (extLines.length) lines.push(...extLines, "");
@@ -599,6 +625,27 @@ export function fixPartition(project, tx, { scene, cellSize, loadRadius, farRadi
   if (totalMoved === 0) return { partitioned: 0, message: "Nothing could be moved: too few container children can leave the world scene. Children stay when a connection or a NodePath refers to them, when they hold a node with a unique name (%Name) or a NodePath that points out of them, or when they hold a streamed container." };
   // Drop the moved nodes, then resources nothing refers to any more.
   file.sections = file.sections.filter((s) => !removeSections.has(s));
+  // The world refers to what went to the shared folder by that file (ResourceLoader caches by path, so the world, its
+  // chunks and their stand-ins hold one object); its own copy is then unused and dropped below.
+  const toShared = (id) => worldSubs.has(id) && sharedWritten.has(id);
+  const worldExt = new Map(); // sub id → id of the world's ext_resource for its shared file
+  const toExt = (t) =>
+    t.replace(/SubResource\("([^"]+)"\)/g, (m, sid) => {
+      if (!toShared(sid)) return m;
+      if (!worldExt.has(sid)) {
+        const nid = file.newExtId("sh");
+        file.addResourceSection(makeSection("ext_resource", { type: String(file.sub.get(sid).attrs.type), path: `res://${sharedWritten.get(sid)}`, id: nid }));
+        worldExt.set(sid, nid);
+      }
+      return `ExtResource("${worldExt.get(sid)}")`;
+    });
+  for (const s of [...file.sections]) {
+    if (s.tag === "ext_resource" || (s.tag === "sub_resource" && toShared(String(s.attrs.id)))) continue;
+    for (const p of s.props) {
+      const t = toExt(p.raw);
+      if (t !== p.raw) s.set(p.key, t);
+    }
+  }
   for (let pass = 0; pass < 6; pass++) {
     const used = { ext: new Set(), sub: new Set() };
     for (const s of file.sections) {

@@ -31,8 +31,9 @@ export function autoCellSize(bounds) {
  */
 export function buildCostMap(objects, { cellSize, viewDistance = 1000, maxCells = 250_000 } = {}) {
   validateCellSize(cellSize);
-  const drawn = objects.filter((o) => (o.kind === "mesh" || o.kind === "multimesh" || o.kind === "csg" || o.kind === "particles") && o.aabb && o.visible !== false);
-  const lights = objects.filter((o) => o.kind === "light" && o.type !== "DirectionalLight3D");
+  // A box or a position with nan or inf in it (a scene can hold them: world.mjs names those nodes) has no cell.
+  const drawn = objects.filter((o) => (o.kind === "mesh" || o.kind === "multimesh" || o.kind === "csg" || o.kind === "particles") && o.aabb && o.aabb.every(Number.isFinite) && o.visible !== false);
+  const lights = objects.filter((o) => o.kind === "light" && o.type !== "DirectionalLight3D" && Number.isFinite(o.transform?.[9]) && Number.isFinite(o.transform?.[11]));
   let bounds = null;
   for (const o of drawn) {
     const c = aabbCenter(o.aabb);
@@ -44,16 +45,20 @@ export function buildCostMap(objects, { cellSize, viewDistance = 1000, maxCells 
       bounds[3] = Math.max(bounds[3], c[2]);
     }
   }
-  if (!bounds) return { cellSize: cellSize ?? 64, cells: [], hotspots: [], bounds: null, columns: 0, rows: 0, viewDistance };
+  const empty = { cellSize: cellSize ?? 64, cells: [], hotspots: [], bounds: null, columns: 0, rows: 0, viewDistance };
+  // A world wider than a double can hold (boxes near ±1e308) has no grid either.
+  if (!bounds || !Number.isFinite(bounds[2] - bounds[0]) || !Number.isFinite(bounds[3] - bounds[1])) return empty;
   let size = cellSize ?? autoCellSize([bounds[0], 0, bounds[1], bounds[2], 0, bounds[3]]);
   let cols;
   let rows;
+  // Doubling the cell ends: the spans are finite, so a large enough cell makes one column and one row.
   for (;;) {
     cols = Math.floor((bounds[2] - bounds[0]) / size) + 1;
     rows = Math.floor((bounds[3] - bounds[1]) / size) + 1;
-    if (cols * rows <= maxCells) break;
+    if (cols * rows <= maxCells || !Number.isFinite(size)) break;
     size *= 2;
   }
+  if (!Number.isFinite(size) || cols * rows > maxCells) return empty;
   const ox = bounds[0];
   const oz = bounds[1];
   const N = cols * rows;

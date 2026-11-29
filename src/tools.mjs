@@ -149,7 +149,27 @@ export function validateArgs(tool, args) {
     } else if (!is(def.type, value)) throw new OptimizerError(`${flag} must be ${kind[def.type] ?? def.type}, got ${show(value)}.`);
   }
   validateEnumArgs(tool, out);
+  validateRanges(tool, out);
   return out;
+}
+
+/**
+ * Rejects a number outside the range its inputSchema gives (minimum, exclusiveMinimum, maximum, exclusiveMaximum),
+ * naming the option, the range and the value: `--pixels -5` would otherwise give every object the shortest
+ * visibility range. Part of validateArgs; optimizer_fix also calls it itself, as it writes into the project.
+ */
+export function validateRanges(tool, args) {
+  for (const [name, def] of Object.entries(tool.inputSchema.properties ?? {})) {
+    const v = args[name];
+    if (typeof v !== "number" || !def) continue;
+    const { minimum: min, exclusiveMinimum: xmin, maximum: max, exclusiveMaximum: xmax } = def;
+    const ok = (min === undefined || v >= min) && (xmin === undefined || v > xmin) && (max === undefined || v <= max) && (xmax === undefined || v < xmax);
+    if (ok) continue;
+    const low = xmin !== undefined ? `greater than ${xmin}` : min !== undefined ? `of at least ${min}` : null;
+    const high = xmax !== undefined ? `less than ${xmax}` : max !== undefined ? `${low ? "" : "of "}at most ${max}` : null;
+    const what = def.type === "integer" ? "a whole number" : "a number";
+    throw new OptimizerError(`--${name.replace(/_/g, "-")} must be ${what} ${[low, high].filter(Boolean).join(" and ")}, got ${show(v)}.`);
+  }
 }
 
 // A value the caller did not really give: missing, empty, or an unexpanded "${...}" placeholder (a plugin setting
@@ -249,20 +269,20 @@ export const TOOLS = [
         fix: { type: "string", enum: Object.keys(FIXES), description: "Which fix." },
         scene: sceneProp,
         dry_run: { type: "boolean", description: "Report what would change and write nothing." },
-        pixels: { type: "number", description: "ranges, instancing, partition: an object is dropped where it is smaller than this many pixels at 1080p (default 6; higher is more aggressive)." },
+        pixels: { type: "number", exclusiveMinimum: 0, description: "ranges, instancing, partition, policy: an object is dropped where it is smaller than this many pixels at 1080p (default 6; higher is more aggressive; above 0)." },
         cell_size: { type: "number", description: "instancing, partition: cell size in metres (default: from the size of the world)." },
-        load_radius: { type: "number", description: "partition: distance at which detail chunks load (default 2.5 cells)." },
-        far_radius: { type: "number", description: "partition: distance at which chunks of large objects load (default: as far as each is visible)." },
+        load_radius: { type: "number", exclusiveMinimum: 0, description: "partition: distance at which detail chunks load (default 2.5 cells)." },
+        far_radius: { type: "number", exclusiveMinimum: 0, description: "partition: distance at which chunks of large objects load (default: as far as each is visible)." },
         far: { type: "boolean", description: "partition: keep large objects visible beyond the load radius (default true). false: everything loads at load_radius." },
         stand_ins: { type: "boolean", description: "partition: draw the large parts of unloaded chunks with a light stand-in scene, one MultiMesh per mesh (default true). false: large objects go into far chunks as real nodes." },
         nodes: { type: "array", items: { type: "string" }, description: "partition: only these container node paths (default: every plain Node3D with many children)." },
-        min_children: { type: "number", description: "partition: a container needs this many children (default 24)." },
-        min_count: { type: "number", description: "instancing: merge a mesh that is placed at least this many times (default 12)." },
+        min_children: { type: "number", minimum: 0, description: "partition: a container needs this many children (default 24)." },
+        min_count: { type: "number", minimum: 0, description: "instancing: merge a mesh that is placed at least this many times (default 12)." },
         shadows: { type: "boolean", description: "ranges: also stop objects smaller than 70 cm casting shadows (default true)." },
         fade: { type: "boolean", description: "ranges: fade objects out over the margin instead of a hysteresis switch (costs a transparent pass while fading)." },
         paraboloid: { type: "boolean", description: "lights: switch small shadowed omni lights to dual-paraboloid shadows (2 passes instead of 6; slightly softer)." },
-        size_limit: { type: "number", description: "textures: also cap texture size at this many pixels." },
-        min_seconds: { type: "number", description: "audio: compress WAV files at least this long (default 10 s)." },
+        size_limit: { type: "number", minimum: 0, description: "textures: also cap texture size at this many pixels (0: no cap)." },
+        min_seconds: { type: "number", minimum: 0, description: "audio: compress WAV files at least this long (default 10 s)." },
         interpolation: { type: "boolean", description: "physics: turn physics interpolation on (default true)." },
         max_steps: { type: "number", description: "physics: physics steps per frame at most (default: from the project)." },
         preset: { type: "string", description: "export: only this export preset, by name (default: every preset)." },
@@ -276,6 +296,7 @@ export const TOOLS = [
       const def = FIXES[a.fix];
       if (!def) throw new OptimizerError(`Unknown fix "${a.fix}".`, `Fixes: ${Object.keys(FIXES).join(", ")}.`);
       if (a.fix === "instancing" || a.fix === "partition") validateCellSize(a.cell_size);
+      validateRanges(toolByName.get("optimizer_fix"), a);
       const project = new Project(a.project ?? ".");
       const args = { ...a };
       if (def.needsScene) args.scene = pickScene(project, a.scene);
@@ -294,14 +315,27 @@ export const TOOLS = [
   {
     name: "optimizer_undo",
     title: "Undo a fix",
-    description: "Restores the files a fix changed and removes the files it created. Without id: the last fix. With list: shows the journal and changes nothing. Refused, with the reason, when a later fix touched the same files or a file the fix wrote was changed since (force overrides the second).",
+    description: "Restores the files a fix changed and removes the files it created. Without id: the last fix. With list: shows the journal and changes nothing. Refused when a later fix touched the same files or uses a file this one created (undo that one first), when a file the fix wrote was changed since (force overrides only this), or when the entry names a path outside the project: a refusal is a failed call (isError, exit 2 on the CLI) whose message says why, and nothing is undone.",
     inputSchema: { type: "object", properties: { project: projectProp, id: { type: "number", description: "Journal entry to undo (default: the last)." }, list: { type: "boolean", description: "Only list the journal." }, force: UNDO_FORCE_PROP } },
     // Without id each call takes back one more entry, so it is not idempotent.
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     handler(a) {
       const project = new Project(a.project ?? ".");
       if (a.list) return { journal: journalEntries(project).map((e) => ({ id: e.id, fix: e.fix, time: e.time, changed: e.changed.length, created: e.created.length })) };
-      return undo(project, a.id, { force: !!a.force });
+      const empty = !journalEntries(project).some((e) => !e.undone);
+      const r = undo(project, a.id, { force: !!a.force });
+      // A refusal (a later fix depends on the entry, a file it wrote changed since, a path outside the project) is a
+      // failed call, as a fix that cannot run is: exit 2 on the CLI and isError over MCP, so `undo && bench` stops.
+      // An empty journal ("Nothing to undo.") is not a failure: there is nothing left to take back.
+      if (r.undone === null && !empty) {
+        const hint = [
+          "Nothing was undone; the journal still holds the entry.",
+          r.changed_since && "On the command line: --force.",
+          r.backups?.length && `Backups: ${r.backups.map((b) => `${b.backup} -> ${b.file}`).join("; ")}.`,
+        ].filter(Boolean).join(" ");
+        throw new OptimizerError(r.message, hint);
+      }
+      return r;
     },
   },
   {
@@ -355,8 +389,10 @@ export const TOOLS = [
         bound: { bound: bound.bound, label: bound.label, counts: bound.counts, text: bound.text, fixes: bound.fixes, run: { label: bound.run.label, rule: bound.run.rule, ms: bound.run.ms } },
         timing: rep.timing,
         passes: rep.passes,
-        stations: (rep.stations ?? []).map((s) => ({ index: s.index, pos: s.pos, frame_ms_p50: s.frame_ms?.p50, draw_calls: s.draw_calls, primitives: s.primitives, bound: at(s.index).label, rule: at(s.index).rule, shares: at(s.index).shares, timing: s.timing, passes: s.passes, shot: s.shot })),
+        stations: (rep.stations ?? []).map((s) => ({ index: s.index, pos: s.pos, ...(s.camera_pos ? { camera_pos: s.camera_pos } : {}), frame_ms_p50: s.frame_ms?.p50, draw_calls: s.draw_calls, primitives: s.primitives, bound: at(s.index).label, rule: at(s.index).rule, shares: at(s.index).shares, timing: s.timing, passes: s.passes, shot: s.shot })),
         streamers: rep.streamers,
+        // GOOrigin's stats when the game has a floating origin (station and hitch positions are world positions).
+        ...(rep.origin ? { origin: rep.origin } : {}),
         errors: r.errors,
         warnings: rep.warnings,
         report_file: r.file,

@@ -147,12 +147,25 @@ static func world_radius(node: GeometryInstance3D) -> float:
 
 
 ## The Image.Format the GPU holds a texture in; -1 when it cannot be told. Texture2D.get_format() is bound since
-## Godot 4.7 (ImageTexture had it before). For an imported texture on 4.3 to 4.6 the format is read from the head of
-## its .ctex file, else asked from the RenderingServer (which knows nothing under the headless dummy renderer).
-## `ask_texture` false skips get_format() (the self-test checks the other ways against it).
-static func texture_format(tex: Texture2D, ask_texture: bool = true) -> int:
+## Godot 4.7 (ImageTexture had it before), but only ImageTexture and the compressed textures answer it: the rest
+## (ViewportTexture, NoiseTexture2D, GradientTexture2D ...) say Image.FORMAT_MAX, which is no format, and are asked
+## the other ways. An AtlasTexture is in the format of its atlas (its RID is the atlas's). For an imported texture
+## on 4.3 to 4.6 the format is read from the head of its .ctex file, else asked from the RenderingServer (which knows
+## nothing under the headless dummy renderer). `ask_texture` false skips get_format() (the self-test checks the
+## other ways against it).
+static func texture_format(texture: Texture2D, ask_texture: bool = true) -> int:
+	var tex := texture
+	var depth := 0
+	while tex.is_class("AtlasTexture") and depth < 8:
+		var atlas: Variant = tex.get(&"atlas")
+		if not (atlas is Texture2D):
+			break
+		tex = atlas as Texture2D
+		depth += 1
 	if ask_texture and tex.has_method(&"get_format"):
-		return int(tex.call(&"get_format"))
+		var asked := int(tex.call(&"get_format"))
+		if asked >= 0 and asked < Image.FORMAT_MAX:
+			return asked
 	if tex is CompressedTexture2D:
 		var stored := ctex_format((tex as CompressedTexture2D).get_load_path())
 		if stored >= 0:

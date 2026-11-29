@@ -27,7 +27,7 @@ Work on $ARGUMENTS (or what the user named). Project: `${user_config.project}` f
 - Textures used in 3D: `optimizer_fix {fix: "textures", dry_run: true}`, then without `dry_run`. VRAM compression and
   mipmaps; `size_limit` also caps the size in pixels, and never raises a lower cap that is set. With `target: "mobile"`
   the audit reports textures over 2048 px (`target/mobile-texture-size`), and the plan passes `size_limit: 2048` when
-  they are on 3D materials. It
+  they are imported textures on 3D materials (a DDS or KTX file has no import settings: export it again smaller). It
   edits `.import` files: bench with `reimport: true`. 2D textures are left alone. Look at the screenshots in
   `optimizer_compare`: UI textures and pixel art must stay sharp.
 - Textures inside `.glb` files (`textures/embedded-in-models`): models that share a texture each carry a copy, so

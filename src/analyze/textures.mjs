@@ -8,6 +8,10 @@ const IMAGE_EXT = [".png", ".jpg", ".jpeg", ".webp", ".tga", ".bmp", ".dds", ".k
 const IMAGE = /\.(?:png|jpe?g|webp|tga|bmp|exr|hdr|dds|ktx2)$/i;
 // Loaded as they are, never imported: ResourceFormatDDS and ResourceFormatKTX (modules/dds, modules/ktx).
 const DIRECT = new Set(["dds", "ktx2"]);
+// Importers without a mipmaps/generate option (ResourceImporterTextureAtlas, ResourceImporterImage).
+const NO_MIPMAP_OPTION = new Set(["texture_atlas", "image"]);
+// ResourceImporterLayeredTexture (cubemap, texture array, cubemap array, 3D texture): mipmaps/generate defaults to true.
+const LAYERED = new Set(["cubemap_texture", "2d_array_texture", "cubemap_array_texture", "3d_texture"]);
 const mb = (b) => Math.round((b / 1048576) * 10) / 10;
 
 // ---- which textures 3D rendering draws --------------------------------------------------------------------------
@@ -191,7 +195,7 @@ export function textureInventory(project) {
     const mode = imp ? imp.param("compress/mode") : undefined;
     const compressed = info.compressed === true || mode === 2 || mode === 4;
     // A DDS file brings its own mipmaps; an imported texture has the ones its import makes.
-    const mipmaps = imp ? imp.param("mipmaps/generate") === true : info.mipmaps === true;
+    const mipmaps = imp ? (LAYERED.has(importer) ? imp.param("mipmaps/generate") !== false : imp.param("mipmaps/generate") === true) : info.mipmaps === true;
     const detect = imp ? imp.param("detect_3d/compress_to") : undefined;
     const highQuality = imp ? imp.param("compress/high_quality") === true : false;
     const in3d = used3d.has(f);
@@ -238,16 +242,23 @@ export function analyzeTextures(project) {
       risk: "reimport",
     });
   }
-  const noMips = list.filter((t) => t.in3d && t.imported && !t.mipmaps && t.width >= 64);
+  // Only importers with a mipmaps/generate option: not texture_atlas (an AtlasTexture draws from the atlas file,
+  // which has its own import) nor image (an Image resource, no texture).
+  const noMips = list.filter((t) => t.in3d && t.imported && !t.mipmaps && t.width >= 64 && !NO_MIPMAP_OPTION.has(t.importer));
   if (noMips.length) {
+    // The textures fix edits the texture importer's files (fixTextures); a layered import is set by hand.
+    const fixable = noMips.some((t) => t.importer === "texture");
+    const layered = noMips.filter((t) => LAYERED.has(t.importer)).length;
     out.push({
       id: "textures/no-mipmaps-3d",
       severity: noMips.length >= 20 ? "medium" : "low",
       category: "quality",
       title: `${noMips.length} textures on 3D materials have no mipmaps`,
-      detail: "Without mipmaps a distant surface samples the full-size texture: it shimmers as the camera moves and misses the texture cache on every pixel. Mipmaps cost a third more memory and fix both.",
+      detail:
+        "Without mipmaps a distant surface samples the full-size texture: it shimmers as the camera moves and misses the texture cache on every pixel. Mipmaps cost a third more memory and fix both." +
+        (layered ? ` ${layered === noMips.length ? (layered === 1 ? "It is" : "They are") : layered === 1 ? "One is" : `${layered} are`} imported as a cubemap, texture array or 3D texture, which the textures fix does not edit: turn on mipmaps/generate in ${layered === 1 ? "its" : "their"} import settings (the Import dock) and re-import.` : ""),
       evidence: noMips.slice(0, 8).map((t) => ({ file: t.path, size: `${t.width}x${t.height}` })),
-      fix: { fix: "textures" },
+      fix: fixable ? { fix: "textures" } : null,
       gain: "stable distant surfaces, faster sampling",
       risk: "reimport",
     });

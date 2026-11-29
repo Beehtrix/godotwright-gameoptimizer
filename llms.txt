@@ -11,14 +11,14 @@ path is an error, never another godot on the PATH).
 
 ## Tools
 
-- optimizer_status: where the project stands in the loop (Godot, runtime kit, journal, runs, baseline) and the next call, ready to make. Reads files only.
+- optimizer_status: where the project stands in the loop (Godot, runtime kit, journal, runs, baseline) and the next call, ready to make: a run after a fix repeats the baseline's scene, mode, renderer, resolution, tier and headless, and it says keep only on "improvement, picture unchanged". baseline names the baseline run (default: "baseline" or a run whose label ends in it, such as fly-baseline: the one the newest run was measured like). Reads files only.
 - optimizer_audit: findings with evidence and a plan of fixes. target: desktop | mobile | web | steamdeck | vr. Optional cell_size (metres) for the cost map. No Godot needed.
 - optimizer_costmap: predicted triangles and draw calls per world cell, hotspots, a benchmark route.
 - optimizer_census: run the game (project or .pck), count the live tree, findings for worlds built from code.
 - optimizer_textures: GPU memory per texture.
 - optimizer_unused: files nothing refers to, by folder with their size. Read-only; exclude_filter gives the export_presets.cfg line.
 - optimizer_fix: install | policy | settings | physics | export | textures | audio | lods | lights | ranges | instancing | partition | origin. dry_run supported. physics takes interpolation (default true) and max_steps; export takes preset; audio takes min_seconds; origin takes threshold and needs install.
-- optimizer_undo: take a fix back: the latest journal entry, or id (a positive whole number that is in the journal; invalid and unknown ids are errors). Refused when a later fix depends on it or a file the fix wrote was edited since (force: true overwrites).
+- optimizer_undo: take a fix back: the latest journal entry, or id (a positive whole number that is in the journal; invalid and unknown ids are errors). Refused when a later fix touched the same files or uses what this one created (undo that one first), or when a file the fix wrote was edited since (force: true overwrites those edits; it does not skip the first check). A refusal is an error (isError, exit code 2) that says why; nothing is undone.
 - optimizer_bench: run the game in Godot, measure frame times, hitches, draw calls per pass, memory, screenshots, and what bounds the frame per station (gpu, cpu-render, script, physics, vsync, or unknown: headless, software renderer).
 - optimizer_compare: before and after, per metric and per screenshot, with a verdict, and which part of the frame the fix moved. Keep a fix only on "improvement, picture unchanged".
 - optimizer_history: every benchmark run, oldest first, with the change against the baseline.

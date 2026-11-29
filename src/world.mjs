@@ -1,8 +1,8 @@
 // The world model: every scene flattened into the objects the renderer and the physics engine will see, with world
 // transforms, boxes, triangle counts and surfaces. Built from the files alone; Godot is not needed.
 import { ResourceFile } from "./godot/tscn.mjs";
-import { IDENTITY, toTransform, mulTransform, xformAabb, unionAabb, refId, isCall, aabbRadius, transformScale, invertTransform } from "./godot/variant.mjs";
-import { readModel } from "./godot/glb.mjs";
+import { IDENTITY, toTransform, mulTransform, xformAabb, unionAabb, refId, isCall, aabbRadius, transformScale } from "./godot/variant.mjs";
+import { readModel, godotTree } from "./godot/glb.mjs";
 
 const MESH_NODES = new Set(["MeshInstance3D", "SoftBody3D"]);
 const LIGHTS = new Set(["DirectionalLight3D", "OmniLight3D", "SpotLight3D"]);
@@ -32,6 +32,34 @@ const MODEL_SCENES = /\.(glb|gltf|fbx|blend|dae|obj)$/i;
 
 function n(v, d) {
   return typeof v === "number" ? v : d;
+}
+/** Whether all twelve numbers of a transform are finite (a scene can hold nan and inf: Godot writes and reads them). */
+export const finiteTransform = (t) => t.every(Number.isFinite);
+
+// The name suffixes of ResourceImporterScene (_teststr and _fixstr, Godot 4.3 to 4.7). Trailing digits, spaces and
+// underscores are left out first (Blender's ".001", with the dot made "_"); then "$x" anywhere (case-insensitive),
+// or "-x" or "_x" at the end.
+const suffixEnd = (s) => {
+  let i = s.length;
+  while (i > 0) {
+    const c = s.charCodeAt(i - 1);
+    if ((c >= 48 && c <= 57) || c <= 32 || c === 95) i--;
+    else break;
+  }
+  return i;
+};
+export function testSuffix(name, x) {
+  const w = name.slice(0, suffixEnd(name)).toLowerCase();
+  return w.includes("$" + x) || w.endsWith("-" + x) || w.endsWith("_" + x);
+}
+/** The name without the suffix (the trailing digits kept); the name without its trailing digits when none matches. */
+export function fixSuffix(name, x) {
+  const what = name.slice(0, suffixEnd(name));
+  const end = name.slice(what.length);
+  const lower = what.toLowerCase();
+  if (lower.includes("$" + x)) return what.split("$" + x).join("") + end; // String::replace is case-sensitive
+  if (lower.endsWith("-" + x) || lower.endsWith("_" + x)) return what.slice(0, what.length - x.length - 1) + end;
+  return what;
 }
 function vec3(v, d) {
   return isCall(v, "Vector3") ? v.args : d;
@@ -126,6 +154,15 @@ export class World {
     // ExtResource and SubResource ids belong to the file that writes them, so a reference resolves there.
     this.owners = new WeakMap();
     this.warnings = [];
+    this.warned = new Set(); // the warnings, for a lookup that does not grow with them
+    this.models = new Map(); // res path of a glTF model → importedModel()
+  }
+
+  /** Adds a warning once. */
+  warn(w) {
+    if (this.warned.has(w)) return;
+    this.warned.add(w);
+    this.warnings.push(w);
   }
 
   scene(path) {
@@ -192,7 +229,20 @@ export class World {
       if (!addedUnder.has(anchor.path)) addedUnder.set(anchor.path, []);
       addedUnder.get(anchor.path).push(node);
     }
-    return { list, byPath, root: list[0] ?? null, addedUnder };
+    // The override sections of this file by every instance node above them, in file order: what an instance passes
+    // down to the scene it instances, found once per file instead of by a scan of the file at every instance.
+    const ovUnder = new Map();
+    for (const node of list) {
+      if (!node.isOverride) continue;
+      for (let at = node.path; at.includes("/"); ) {
+        at = at.slice(0, at.lastIndexOf("/"));
+        const a = byPath.get(at);
+        if (!a || a.isOverride || !a.instance) continue;
+        if (!ovUnder.has(at)) ovUnder.set(at, []);
+        ovUnder.get(at).push(node);
+      }
+    }
+    return { list, byPath, root: list[0] ?? null, addedUnder, ovUnder };
   }
 
   /** A property value that a section of `file` (res path `path`) holds, remembered as written there. */
@@ -319,7 +369,7 @@ export class World {
    * instance node keeps these unless it sets its own: Godot does not save a value that equals the instanced one.
    */
   rootProp(path, key, depth = 0) {
-    if (MODEL_SCENES.test(path)) return undefined;
+    if (MODEL_SCENES.test(path)) return key === "transform" ? this.modelRootTransform(path) : undefined;
     const sc = this.scene(path);
     const root = sc?.nodes.root;
     if (!root) return undefined;
@@ -338,6 +388,14 @@ export class World {
     const objects = [];
     const stats = { nodes: 0, scripts: 0, instances: 0, depthLimit: false, truncated: false };
     const stack = new Set();
+    // Nodes whose transform is nan or inf where it starts (not their children): {node, file}.
+    const nonFinite = [];
+    const badSeen = new Set();
+    const badTransform = (node, file) => {
+      if (badSeen.has(node)) return;
+      badSeen.add(node);
+      nonFinite.push({ node, file, what: "transform" });
+    };
     const layer = (into, key, props) => {
       let m = into.get(key);
       if (!m) into.set(key, (m = new Map()));
@@ -358,6 +416,23 @@ export class World {
       if (!sc || !sc.nodes.root) return null;
       stack.add(path);
       const placed = new Map();
+      // What the scenes above set inside an instance node of this file, by that node: indexed once per walk, in the
+      // order of `overrides`, so an instance looks up its own instead of filtering all of them.
+      let below = null;
+      const overridesUnder = (at) => {
+        if (!overrides) return [];
+        if (!below) {
+          below = new Map();
+          for (const e of overrides) {
+            for (let k = e[0]; k.includes("/"); ) {
+              k = k.slice(0, k.lastIndexOf("/"));
+              if (!below.has(k)) below.set(k, []);
+              below.get(k).push(e);
+            }
+          }
+        }
+        return below.get(at) ?? [];
+      };
       const merge = (at, inner) => {
         if (inner) for (const [k, v] of inner) placed.set(k === "." ? at : at === "." ? k : `${at}/${k}`, v);
       };
@@ -376,8 +451,7 @@ export class World {
             }
           }
           if (!rec) {
-            const w = `${path}: ${o.path} hangs under ${o.parent}, which ${inner ? "is not in the scene it instances" : "could not be read"}; it is left out.`;
-            if (!this.warnings.includes(w)) this.warnings.push(w);
+            this.warn(`${path}: ${o.path} hangs under ${o.parent}, which ${inner ? "is not in the scene it instances" : "could not be read"}; it is left out.`);
             continue;
           }
           visit(o, rec.t, rec.visible, atHere ? `${atHere}/${rel}` : rel, true);
@@ -400,7 +474,10 @@ export class World {
         const type = node.type;
         const spatial = isNode3D(type ?? (inst ? this.rootType(inst) : null));
         const local = toTransform(prop("transform"));
-        const t = pT && prop("top_level") !== true ? (local === IDENTITY ? pT : mulTransform(pT, local)) : local;
+        const inherits = pT && prop("top_level") !== true;
+        const t = inherits ? (local === IDENTITY ? pT : mulTransform(pT, local)) : local;
+        // A transform saved as nan or inf (Godot writes and reads them): named here, at the node it starts from.
+        if (!finiteTransform(t) && !(inherits && !finiteTransform(pT))) badTransform(here || ".", this.ownerOf(prop("transform"), path, sc.file).path);
         // Visible in the tree: this node and every Node3D above it, up to one whose parent is no Node3D.
         const visible = (!spatial || pVis !== false) && prop("visible") !== false;
         const mine = { t: spatial ? t : null, visible: spatial ? visible : true };
@@ -418,15 +495,15 @@ export class World {
             if (overrides) for (const [k, m] of overrides) layer(childOv, k, m);
           } else {
             stats.instances++;
-            const pre = node.path + "/";
+            const cut = node.path.length + 1;
             layer(childOv, ".", this.layerOf(s, path, sc.file));
-            for (const o of sc.nodes.list) if (o.isOverride && o.path.startsWith(pre)) layer(childOv, o.path.slice(pre.length), this.layerOf(o.section, path, sc.file));
+            for (const o of sc.nodes.ovUnder.get(node.path) ?? []) layer(childOv, o.path.slice(cut), this.layerOf(o.section, path, sc.file));
             if (ov) layer(childOv, ".", ov);
-            if (overrides) for (const [k, m] of overrides) if (k.startsWith(pre)) layer(childOv, k.slice(pre.length), m);
+            for (const [k, m] of overridesUnder(node.path)) layer(childOv, k.slice(cut), m);
           }
           let inner = null;
           if (/\.(glb|gltf)$/i.test(inst)) {
-            inner = this.emitModel(objects, inst, t, here, base, childOv);
+            inner = this.emitModel(objects, inst, t, here, base, childOv, badTransform);
             stats.nodes += inner.size - 1;
             if (base.script) stats.scripts++;
           } else if (/\.(tscn|scn)$/i.test(inst)) {
@@ -454,51 +531,207 @@ export class World {
       return placed;
     };
     walkScene(scenePath, IDENTITY, true, "", 0, null);
-    return { scene: scenePath, objects, stats };
+    // A box that is not finite (from such a transform, or a mesh, MultiMesh or model that holds nan or inf) is no
+    // box: the object keeps its kind and counts, but has no place in the world (aabb null, nonFinite true), so the
+    // cost map, the bounds and the fixes that place things by their box leave it out.
+    for (const o of objects) {
+      const badT = Array.isArray(o.transform) && !finiteTransform(o.transform);
+      if (o.aabb && !o.aabb.every(Number.isFinite)) {
+        o.aabb = null;
+        o.nonFinite = true;
+        if (!badT && !badSeen.has(o.path)) {
+          badSeen.add(o.path);
+          nonFinite.push({ node: o.path, file: o.modelPath ?? o.scene, what: "box" });
+        }
+      } else if (badT) o.nonFinite = true;
+    }
+    return { scene: scenePath, objects, stats, nonFinite };
   }
 
   /**
-   * A glTF model placed as a scene: its instance object, then one mesh object per mesh node. `ov` holds what the
-   * scenes above set on the model's nodes, by node path ("." the root): an inherited scene or editable children
-   * override a mesh node's transform, visibility, shadow, visibility range and materials (the importer gives a
-   * MeshInstance3D that casts shadows and has no range). Returns the model's node paths with the transform and
-   * visibility their children get ({model: true}: a node without a mesh has the transform of the nearest one above
-   * it that the reader keeps).
+   * The glTF naming version an import uses: its gltf/naming_version, else what Godot fills in. An .import written
+   * before the option existed means version 0 to Godot 4.3 to 4.5 (handle_compatibility_options); a new import gets
+   * the default (1 before Godot 4.5, 2 from it).
    */
-  emitModel(objects, target, t, here, base, ov) {
+  namingVersion(imp) {
+    const v = imp?.param("gltf/naming_version");
+    if (typeof v === "number") return v;
+    const m = /^(\d+)\.(\d+)/.exec(this.project.engineVersion ?? "");
+    const at = m ? Number(m[1]) * 100 + Number(m[2]) : 407;
+    if (imp && at < 406) return 0;
+    return at < 405 ? 1 : 2;
+  }
+
+  /**
+   * A glTF model as Godot's scene importer makes it, from the file and its .import (cached per file): the node tree
+   * GLTFDocument builds (godotTree), then ResourceImporterScene's steps that change what is drawn and where.
+   * nodes/root_scale (default 1) with nodes/apply_root_scale (default true) scales every node's position and every
+   * mesh; without apply_root_scale it scales the root instead. Name suffixes (_pre_fix_node, unless
+   * nodes/use_name_suffixes or nodes/use_node_type_suffixes is false): -noimp removes a node and what is under it,
+   * -colonly and -convcolonly make a mesh a StaticBody3D, -navmesh a NavigationRegion3D, -occonly removes it after
+   * baking, -occ, -col and -convcol keep it under the name without the suffix, -rigid, -vehicle and -wheel put a body
+   * above it. Then import/skip_import in _subresources removes a node, and mesh_instance/cast_shadow and
+   * visibility_range_* are a mesh's defaults. Returns {nodes (in tree order: path, parent index, local, visible,
+   * kind, and draw for a mesh the importer keeps), rootLocal, rootDraw (a mesh at the root), and the aabb, triangles
+   * and surfaces of what is drawn, in the model's space}.
+   */
+  importedModel(target) {
+    if (this.models.has(target)) return this.models.get(target);
     const model = readModel(this.project.abs(target));
     const imp = this.project.importOf(target);
-    const lods = imp?.param("meshes/generate_lods");
-    objects.push({ ...base, kind: "instance", target, aabb: model.aabb ? xformAabb(t, model.aabb) : null, model: true });
+    const param = (k) => imp?.param(k);
+    const tree = godotTree(model, this.namingVersion(imp));
+    const root = { name: "", kind: tree.rootMesh ? "mesh" : "root", mesh: tree.rootMesh?.mesh ?? -1, skinned: !!tree.rootMesh?.skinned, local: tree.rootLocal, visible: true, children: [], up: null };
+    const all = tree.nodes.map((x) => ({ name: x.name, kind: x.kind, mesh: x.mesh, skinned: x.skinned, local: x.local, visible: x.visible, children: [], up: null }));
+    tree.nodes.forEach((x, i) => {
+      const p = x.parent < 0 ? root : all[x.parent];
+      all[i].up = p;
+      p.children.push(all[i]);
+    });
+    // nodes/root_scale.
+    const rs = typeof param("nodes/root_scale") === "number" && Number.isFinite(param("nodes/root_scale")) ? param("nodes/root_scale") : 1;
+    const applied = param("nodes/apply_root_scale") !== false;
+    let meshScale = 1;
+    if (rs !== 1) {
+      if (applied) {
+        meshScale = rs;
+        const scale = (x) => {
+          x.local = [...x.local.slice(0, 9), x.local[9] * rs, x.local[10] * rs, x.local[11] * rs];
+          x.children.forEach(scale);
+        };
+        scale(root);
+      } else root.local = [...root.local.slice(0, 9).map((v) => v * rs), ...root.local.slice(9)]; // Node3D.scale(): the basis only
+    }
+    // _pre_fix_node: children first, then the node.
+    const remove = (x) => x.up.children.splice(x.up.children.indexOf(x), 1);
+    const wrap = (x, kind, name) => {
+      // replace_by: the body takes the node's place, transform and children, and the node goes under it.
+      const body = { name, kind, mesh: -1, skinned: false, local: x.local, visible: true, children: [...x.children, x], up: x.up };
+      x.up.children[x.up.children.indexOf(x)] = body;
+      for (const c of body.children) c.up = body;
+      x.children = [];
+      x.local = IDENTITY;
+    };
+    const sibling = (x, name) => x.up.children.some((c) => c.name === name);
+    const useNames = param("nodes/use_name_suffixes") !== false;
+    const useTypes = param("nodes/use_node_type_suffixes") !== false;
+    const preFix = (x) => {
+      for (let i = 0; i < x.children.length; ) if (preFix(x.children[i])) i++;
+      if (x === root) return true;
+      const name = x.name;
+      const mesh = x.kind === "mesh";
+      if (testSuffix(name, "noimp")) {
+        remove(x);
+        return false;
+      }
+      if (!useTypes) return true;
+      if (testSuffix(name, "colonly") || testSuffix(name, "convcolonly")) {
+        const fixed = fixSuffix(name, testSuffix(name, "colonly") ? "colonly" : "convcolonly");
+        if (fixed === "") {
+          remove(x);
+          return false;
+        }
+        if (mesh) Object.assign(x, { kind: "body", mesh: -1, name: fixed });
+      } else if (testSuffix(name, "rigid") && mesh) wrap(x, "body", fixSuffix(name, "rigid_body"));
+      else if ((testSuffix(name, "col") || testSuffix(name, "convcol")) && mesh) {
+        const fixed = fixSuffix(name, testSuffix(name, "col") ? "col" : "convcol");
+        if (fixed && !sibling(x, fixed)) x.name = fixed;
+      } else if (testSuffix(name, "navmesh") && mesh) Object.assign(x, { kind: "navigation", mesh: -1, name: fixSuffix(name, "navmesh") });
+      else if (testSuffix(name, "occ") || testSuffix(name, "occonly")) {
+        if (mesh && testSuffix(name, "occ")) {
+          const fixed = fixSuffix(name, "occ");
+          if (fixed && !sibling(x, fixed)) x.name = fixed;
+        } else if (mesh) {
+          remove(x);
+          return false;
+        }
+      } else if (testSuffix(name, "vehicle") || testSuffix(name, "wheel")) {
+        const fixed = fixSuffix(name, testSuffix(name, "vehicle") ? "vehicle" : "wheel");
+        wrap(x, "body", fixed);
+        x.name = fixed;
+      }
+      return true;
+    };
+    if (useNames) preFix(root);
+    // _post_fix_node: per-node settings of the import, by the node's path after the renames.
+    const sub = param("_subresources");
+    const settings = sub && typeof sub === "object" && !sub.$ && sub.nodes && typeof sub.nodes === "object" ? sub.nodes : {};
+    const postFix = (x, path) => {
+      for (let i = 0; i < x.children.length; ) if (postFix(x.children[i], path ? `${path}/${x.children[i].name}` : x.children[i].name)) i++;
+      const set = settings[`PATH:${path || "."}`];
+      if (x !== root && set && (set["import/skip_import"] === true || set["import/skip_import"] === 1)) {
+        remove(x);
+        return false;
+      }
+      if (set && x.kind === "mesh") x.settings = set;
+      return true;
+    };
+    postFix(root, "");
+    // In tree order, with transforms in the model's space (the root's own transform left out: it is the instance's).
+    const nodes = [];
+    let aabb = null;
+    let triangles = 0;
+    let surfaces = 0;
+    const drawn = (x, mt) => {
+      const m = model.meshes[x.mesh];
+      const box = m.aabb ? (meshScale === 1 ? m.aabb : m.aabb.map((v) => v * meshScale)) : null;
+      if (box) aabb = unionAabb(aabb, xformAabb(mt, box));
+      triangles += m.triangles;
+      surfaces += m.surfaces;
+      const set = x.settings ?? {};
+      return { meshKey: x.mesh, box, triangles: m.triangles, surfaces: m.surfaces, materials: m.materials, castShadow: n(set["mesh_instance/cast_shadow"], 1), visBegin: n(set["mesh_instance/visibility_range_begin"], 0), visEnd: n(set["mesh_instance/visibility_range_end"], 0) };
+    };
+    const rootDraw = root.kind === "mesh" && model.meshes[root.mesh] ? { ...drawn(root, IDENTITY), skinned: root.skinned } : null;
+    const walk = (x, parent, prefix, mt) => {
+      for (const c of x.children) {
+        const path = prefix ? `${prefix}/${c.name}` : c.name;
+        const cmt = c.local === IDENTITY ? mt : mulTransform(mt, c.local);
+        const e = { path, parent, local: c.local, visible: c.visible, kind: c.kind, skinned: c.skinned, draw: c.kind === "mesh" && model.meshes[c.mesh] ? drawn(c, cmt) : null };
+        nodes.push(e);
+        walk(c, nodes.length - 1, path, cmt);
+      }
+    };
+    walk(root, -1, "", IDENTITY);
+    const out = { nodes, rootLocal: root.local, rootDraw, aabb, triangles, surfaces, lods: param("meshes/generate_lods") };
+    this.models.set(target, out);
+    return out;
+  }
+
+  /** The transform a model's root has where an instance does not set one (a Transform3D value), or undefined. */
+  modelRootTransform(target) {
+    if (!/\.(glb|gltf)$/i.test(target)) {
+      // A model this reader cannot open: only its root scale is known.
+      const imp = this.project.importOf(target);
+      const rs = imp?.param("nodes/root_scale");
+      if (imp?.param("nodes/apply_root_scale") !== false || typeof rs !== "number" || !Number.isFinite(rs) || rs === 1) return undefined;
+      return { $: "Transform3D", args: [rs, 0, 0, 0, rs, 0, 0, 0, rs, 0, 0, 0] };
+    }
+    const r = this.importedModel(target).rootLocal;
+    if (r === IDENTITY || r.every((v, i) => v === IDENTITY[i])) return undefined;
+    if (!this.rootTransforms) this.rootTransforms = new Map();
+    if (!this.rootTransforms.has(target)) this.rootTransforms.set(target, { $: "Transform3D", args: r });
+    return this.rootTransforms.get(target);
+  }
+
+  /**
+   * A glTF model placed as a scene: its instance object, then one mesh object per mesh node that the importer keeps
+   * drawn (importedModel). `ov` holds what the scenes above set on the model's nodes, by node path ("." the root): an
+   * inherited scene or editable children override a node's transform and visibility, and a mesh node's shadow,
+   * visibility range and materials (the importer gives a MeshInstance3D that casts shadows and has no range, unless
+   * the import's per-node settings say otherwise). Returns every node path of the model with the world transform and
+   * visibility its children get ({model: true}). `bad(node, file)` is told about a node whose transform goes nan or
+   * inf there.
+   */
+  emitModel(objects, target, t, here, base, ov, bad = () => {}) {
+    const m = this.importedModel(target);
+    objects.push({ ...base, kind: "instance", target, aabb: m.aabb ? xformAabb(t, m.aabb) : null, model: true });
     const start = objects.length;
-    // Godot names a model's nodes with . : @ / " % replaced by _ (String::validate_node_name).
-    const godotPath = (p) => p.split("/").map((seg) => seg.replace(/[.:@/"%]/g, "_")).join("/");
     const get = (p, k) => {
-      const m = ov?.get(p);
-      return m && m.has(k) ? m.get(k) : undefined;
+      const o = ov?.get(p);
+      return o && o.has(k) ? o.get(k) : undefined;
     };
     const nodes = new Map([[".", { t, visible: base.visible, model: true }]]);
-    const known = new Map([["", { model: IDENTITY, world: t }]]); // the root and the mesh nodes: model and world transforms
-    for (const it of model.instances) {
-      const path = godotPath(it.node);
-      const parts = path.split("/");
-      let visible = base.visible;
-      for (let k = 1; k <= parts.length; k++) {
-        const at = parts.slice(0, k).join("/");
-        if (get(at, "visible") === false) visible = false;
-        if (k < parts.length && !nodes.has(at)) nodes.set(at, { t: null, visible, model: true });
-      }
-      const parent = parts.slice(0, -1).join("/");
-      let anc = parent;
-      while (anc && !known.has(anc)) anc = anc.includes("/") ? anc.slice(0, anc.lastIndexOf("/")) : "";
-      const a = known.get(anc);
-      const own = get(path, "transform");
-      // An overridden transform replaces the node's own; it is placed exactly when its parent's transform is known.
-      const rel = own !== undefined && anc === parent ? toTransform(own) : mulTransform(invertTransform(a.model), it.transform);
-      const wt = mulTransform(a.world, rel);
-      known.set(path, { model: it.transform, world: wt });
-      nodes.set(path, { t: wt, visible, model: true });
-      const mesh = model.meshes[it.mesh];
+    const mesh = (d, path, wt, visible, skinned) => {
       let material = this.refKey(base.scene, null, get(path, "material_override"));
       for (let i = 0; i < 8 && !material; i++) material = this.refKey(base.scene, null, get(path, `surface_material_override/${i}`));
       objects.push({
@@ -507,33 +740,42 @@ export class World {
         inInstance: true,
         kind: "mesh",
         type: "MeshInstance3D",
-        path: here ? `${here}/${path}` : path,
-        meshKey: `${target}#${it.mesh}`,
-        materialKey: material ?? `${target}#m${it.materials.join(",")}`,
-        triangles: it.triangles,
-        surfaces: it.surfaces,
-        aabb: mesh.aabb ? xformAabb(wt, mesh.aabb) : null,
+        path: path === "." ? here || "." : here ? `${here}/${path}` : path,
+        meshKey: `${target}#${d.meshKey}`,
+        materialKey: material ?? `${target}#m${d.materials.join(",")}`,
+        triangles: d.triangles,
+        surfaces: d.surfaces,
+        aabb: d.box ? xformAabb(wt, d.box) : null,
         transform: wt,
         visible,
-        castShadow: n(get(path, "cast_shadow"), 1) !== 0,
-        visEnd: n(get(path, "visibility_range_end"), 0),
-        visBegin: n(get(path, "visibility_range_begin"), 0),
-        hasLods: lods !== false,
-        skinned: it.skinned,
+        castShadow: n(get(path, "cast_shadow"), d.castShadow) !== 0,
+        visEnd: n(get(path, "visibility_range_end"), d.visEnd),
+        visBegin: n(get(path, "visibility_range_begin"), d.visBegin),
+        hasLods: m.lods !== false,
+        skinned,
         modelPath: target,
         script: null,
       });
-    }
-    // A node without a mesh: the transform of the nearest node above it that is known.
-    for (const [p, rec] of nodes) {
-      if (rec.t) continue;
-      let up = p;
-      while (up && !known.has(up)) up = up.includes("/") ? up.slice(0, up.lastIndexOf("/")) : "";
-      rec.t = known.get(up).world;
+    };
+    if (m.rootDraw) mesh(m.rootDraw, ".", t, base.visible, m.rootDraw.skinned);
+    const worlds = new Array(m.nodes.length);
+    const shown = new Array(m.nodes.length);
+    for (let k = 0; k < m.nodes.length; k++) {
+      const e = m.nodes[k];
+      const pt = e.parent < 0 ? t : worlds[e.parent];
+      const own = get(e.path, "transform");
+      const local = own !== undefined ? toTransform(own) : e.local;
+      const wt = local === IDENTITY ? pt : mulTransform(pt, local);
+      if (finiteTransform(pt) && !finiteTransform(wt)) bad(here ? `${here}/${e.path}` : e.path, own !== undefined ? this.ownerOf(own, base.scene, null).path : target);
+      const visible = (e.parent < 0 ? base.visible : shown[e.parent]) && e.visible && get(e.path, "visible") !== false;
+      worlds[k] = wt;
+      shown[k] = visible;
+      nodes.set(e.path, { t: wt, visible, model: true });
+      if (e.draw) mesh(e.draw, e.path, wt, visible, e.skinned);
     }
     objects[start - 1].span = [start, objects.length];
-    objects[start - 1].triangles = model.triangles;
-    objects[start - 1].surfaces = model.surfaces;
+    objects[start - 1].triangles = m.triangles;
+    objects[start - 1].surfaces = m.surfaces;
     return nodes;
   }
 
@@ -747,6 +989,9 @@ export function summarize(flat) {
   }
   sum.uniqueMeshes = meshes.size;
   sum.materials = mats.size;
+  // Nodes with a nan or inf transform or box (nonFiniteFinding): only when there are any, so the summary of a sound
+  // scene is as it was.
+  if (flat.nonFinite?.length) sum.nonFinite = flat.nonFinite.length;
   // Forward+ and Mobile draw identical mesh and material pairs in one instanced call when they sort together:
   // the number of distinct pairs is the floor of the draw calls per pass, the number of surfaces the ceiling.
   const pairs = new Map();
@@ -756,6 +1001,32 @@ export function summarize(flat) {
   sum.batches = [...pairs.values()].reduce((a, b) => a + b, 0) + sum.multimeshes;
   if (sum.bounds) sum.extent = [sum.bounds[3] - sum.bounds[0], sum.bounds[4] - sum.bounds[1], sum.bounds[5] - sum.bounds[2]].map((x) => Math.round(x * 10) / 10);
   return sum;
+}
+
+/**
+ * The finding for nodes whose transform (or box) is nan or inf, from a flattened scene, or null when there are none.
+ * Godot writes such a transform as nan or inf (a @tool script or a physics blow-up left the node there when the scene
+ * was saved) and loads it back as it is. The node has no place in the world: the cost map, the bounds and the fixes
+ * that place things by their box leave it out, so the finding names it instead. For the world rules (analyzeWorld).
+ */
+export function nonFiniteFinding(flat) {
+  const list = flat?.nonFinite ?? [];
+  if (!list.length) return null;
+  const transforms = list.filter((b) => b.what === "transform").length;
+  const what = transforms === list.length ? "a transform" : transforms ? "a transform or box" : "a box";
+  return {
+    scene: flat.scene,
+    id: "world/non-finite-transform",
+    severity: "medium",
+    category: "precision",
+    title: `${list.length} node${list.length === 1 ? " has" : "s have"} ${what} with nan or inf: ${list[0].node}${list.length > 1 ? " and more" : ""}`,
+    detail:
+      "The scene files hold nan or inf in these nodes' transforms (Godot writes a broken transform that way, for example after a @tool script or a physics blow-up moved a node, and loads it back as it is), or a mesh, MultiMesh or model that holds such numbers. A node there has no position: where it is drawn, what it hides and how its physics behaves are undefined, and every node under it inherits the same. The audit leaves them out of the cost map and the world bounds. Select the node in the editor and set a finite transform (or fix the resource), then find what wrote it.",
+    evidence: list.slice(0, 12).map((b) => ({ node: b.node, file: b.file, value: b.what })),
+    metric: { nodes: list.length },
+    fix: null,
+    risk: "none",
+  };
 }
 
 export { aabbRadius, transformScale };

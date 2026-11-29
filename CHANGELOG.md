@@ -175,6 +175,61 @@ worlds built from code. Installs as a Claude Code plugin or a Gemini CLI extensi
   repeats what was typed, and an id that is not in the journal is an error too (exit 2 on the CLI, `isError` over
   MCP) that lists the entries. Before, `undo abc` silently undid the last fix and `undo 99` exited 0. Thanks to
   @KripakaraMN15! (#22, #24)
+- A second, adversarial review of this release found 34 more issues; each is fixed with a regression test:
+  - Agents:
+    - `optimizer_status` keeps a fix only on "improvement, picture unchanged". On "mixed" or "more hitches" it
+      points at the hitches and the undo id, on "picture not compared" it asks for a picture check, on "no
+      measurable change" it suggests `optimizer_undo`. Before, it said "Keep <fix>" after all of these.
+    - The run `optimizer_status` suggests after a fix repeats the baseline's scene, mode, renderer, resolution,
+      quality tier, headless setting and `godot` binary; a run measured differently is measured again, not judged.
+      It finds the `fly-baseline` and `mobile-baseline` runs the MCP prompts make, and takes a `baseline` input.
+    - `undo abc`, `undo 1.5` and `undo -1` inside a project are errors and undo nothing; a lone argument is the
+      project only when it is a folder that exists. A refused undo is an error (exit 2, `isError`) with its reason;
+      `--force` overrides only the edited-files refusal, as the README now says. The one-argument form keeps
+      @KripakaraMN15's #22 behaviour and tests.
+    - Fix inputs are range-checked: `pixels`, `load_radius` and `far_radius` above 0, the counts and sizes 0 or
+      more. Before, `--pixels -5` gave every object a 30 m visibility range.
+    - MCP: a client that asks for 2025-03-26 gets 2025-03-26 again (TypeScript SDK 1.12 and older connect), with
+      JSON-RPC batches answered on that connection as that version requires.
+    - `optimizer_unused` with `folder` `res://`, `./` or the project root lists the whole project. `optimizer_bench`
+      returns GOOrigin's stats and each station's camera position.
+  - Rules:
+    - `world/non-finite-transform`: a node whose saved transform (or mesh) holds `nan` or `inf` is named. Before, it
+      hung `audit`, `costmap` and `bench`; now it is left out of the cost map, the bounds and the instancing fix.
+    - The audio and materials rules read the overrides of every scene in an inheritance chain, also when a third
+      scene places the variant.
+    - settings/recommended and the textures fix no longer ask for `import_s3tc_bptc` when every export preset is
+      Android, iOS, visionOS, macOS arm64, a desktop preset with S3TC/BPTC off, or Web without `for_desktop`.
+    - `runtime/kit-not-applied` also names the fog buffer and SDFGI findings an unapplied kit hides.
+      `target/mobile-texture-size` and `textures/no-mipmaps-3d` point at the textures fix only for files it edits
+      (not DDS/KTX, atlas, image or layered imports). `optimizer_explain physics/run-on-separate-thread` explains
+      the "Space state is inaccessible" errors.
+  - Model:
+    - glTF models are read as Godot's importer makes them: `nodes/root_scale` (with and without `apply_root_scale`),
+      the name suffixes (`-noimp`, `-colonly`, `-navmesh`, `-occonly`, `-col`, `-rigid` and the others) and
+      `import/skip_import`, and Godot's node names (unique counters, unnamed nodes, `gltf/naming_version`, skeletons
+      and bone attachments), so overrides find their nodes and a model imported at 0.01 no longer raises
+      `world/far-from-origin`.
+    - `unused` and the load-time rules resolve a relative `load()`, `load_threaded_request()` and
+      `change_scene_to_file()` path from `res://`, as ResourceLoader does; `preload()` and `extends` stay relative
+      to the script.
+    - Flatten and the dependency scan are linear: 20k instances with an override each flatten in about 0.35 s (was
+      11 s), and 40k paths on one line scan in about 45 ms (was 15 s).
+  - Fixes:
+    - partition keeps a sub-resource that the world and moved nodes share as one resource in
+      `<scene>_chunks/shared/`, so a script that changes the world's material reaches the streamed nodes too, and
+      writes relative `ext_resource` paths it copies into other folders as the `res://` paths they name.
+  - Measuring and the runtime kit:
+    - `optimizer_bench` in a game with a GOOrigin measures the right views: route positions go through the origin's
+      offset, hitch positions are world positions.
+    - `GOOrigin.shader_global` is set in a running game (it asked an editor-only RenderingServer call before), and a
+      GOStreamer in or below `go_origin_skip` is no longer told to shift.
+    - The frame bound names time spent in `RenderingServer.draw` outside the measured viewports as `unknown (in
+      draw)` instead of calling such frames script-bound.
+    - `optimizer_census` on Godot 4.7 no longer counts AtlasTexture, ViewportTexture, NoiseTexture2D and other
+      textures as uncompressed (`get_format()` answers `FORMAT_MAX` for them).
+    - Docs: `GOStreamer.load_all_blocking()` is for baking and tests; pipeline compile counts need Godot 4.4 or
+      newer; the plugin README says where `sarif` and `optimizer_demo` write.
 
 ## 0.2.0
 

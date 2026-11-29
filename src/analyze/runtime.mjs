@@ -5,6 +5,7 @@ import { codeStrings } from "../deps.mjs";
 import { analyzeSettings } from "./settings.mjs";
 import { analyze as analyzeEnvironment } from "./environment.mjs";
 import { analyze as analyzeTargets } from "./targets.mjs";
+import { sdfgiOpenWorld, SDFGI_OPEN_WORLD } from "./world.mjs";
 
 const KIT = "addons/gameoptimizer/";
 const QUALITY = KIT + "go_quality.gd";
@@ -13,6 +14,8 @@ const GOVERNOR = KIT + "go_governor.gd";
 const MASKED = [
   { id: "settings/native-high-resolution", family: "settings" },
   { id: "environment/expensive-effects", family: "environment" },
+  { id: "environment/volumetric-fog-resolution", family: "environment" },
+  { id: SDFGI_OPEN_WORLD.id, family: "world" },
   { id: "target/steamdeck-native-resolution", family: "targets" },
 ];
 
@@ -87,7 +90,13 @@ function tiersFile(project) {
 /** Findings the kit keeps quiet: each family run again as if the kit were not there. */
 function masked(project, ctx) {
   const without = { ...ctx, hasQualityKit: false };
-  const runs = { settings: () => analyzeSettings(project, without), environment: () => (ctx.world ? analyzeEnvironment(project, without) : []), targets: () => analyzeTargets(project, without) };
+  const runs = {
+    settings: () => analyzeSettings(project, without),
+    environment: () => (ctx.world ? analyzeEnvironment(project, without) : []),
+    // The world rules run per scene with the cost map; this one only needs the scene and its summary.
+    world: () => ((ctx.scenes ?? []).some((s) => sdfgiOpenWorld(s.flat, s.summary)) ? [SDFGI_OPEN_WORLD] : []),
+    targets: () => analyzeTargets(project, without),
+  };
   const out = [];
   for (const [family, run] of Object.entries(runs)) {
     const ids = MASKED.filter((m) => m.family === family).map((m) => m.id);
@@ -146,7 +155,7 @@ export const EXPLAIN = {
   "runtime-kit": {
     title: "The runtime kit: installed is not applied",
     findings: ["runtime/kit-not-applied"],
-    text: "optimizer_fix install copies addons/gameoptimizer into the game and registers its autoloads, but the autoloads wait to be told. GOQuality applies a tier only through apply_tier(name), or by itself when its exported apply_on_ready is true (off by default): then it runs load_saved() and falls back to apply_tier with the tiers file's default. load_saved() alone restores what save() wrote, which needs a tier applied first, and auto_detect() only returns a name. GOGovernor stays off until GOGovernor.start(fps) (or its exported enabled is true). While the kit is installed the audit does not report native high resolution, costly environment effects or the Steam Deck's native resolution, because a tier handles them; a kit that never applies leaves them as they are. The usual start: if not GOQuality.load_saved(): GOQuality.apply_tier(GOQuality.auto_detect()), then GOGovernor.start(60) where the game should hold a frame rate. A settings menu calls set_value for single keys and save() to keep the choice.",
+    text: "optimizer_fix install copies addons/gameoptimizer into the game and registers its autoloads, but the autoloads wait to be told. GOQuality applies a tier only through apply_tier(name), or by itself when its exported apply_on_ready is true (off by default): then it runs load_saved() and falls back to apply_tier with the tiers file's default. load_saved() alone restores what save() wrote, which needs a tier applied first, and auto_detect() only returns a name. GOGovernor stays off until GOGovernor.start(fps) (or its exported enabled is true). While the kit is installed the audit does not report native high resolution, costly environment effects, a raised volumetric fog buffer, SDFGI on an open world or the Steam Deck's native resolution, because a tier handles them; a kit that never applies leaves them as they are. The usual start: if not GOQuality.load_saved(): GOQuality.apply_tier(GOQuality.auto_detect()), then GOGovernor.start(60) where the game should hold a frame rate. A settings menu calls set_value for single keys and save() to keep the choice.",
     check: "optimizer_audit again: runtime/kit-not-applied is gone once a script calls apply_tier or apply_on_ready is on. optimizer_bench with tier low and tier ultra shows the range the tiers give.",
   },
 };

@@ -51,7 +51,9 @@ Start Claude Code in your Godot project folder and ask, for example: *"Make this
   repository on the first start. It needs Node.js 20 or newer and has no dependencies. `optimizer_bench`,
   `optimizer_census` and `optimizer_import` run your Godot binary on your project, which runs the project's own
   scripts.
-- **Writes:** only inside your project. Every fix goes through a journal in `.gameoptimizer/` (with the benchmark
+- **Writes:** inside your project, plus the two places you name yourself: the folder you give `optimizer_demo`, and
+  the SARIF file you give `optimizer_check` (`sarif`; a relative path starts at the folder the server runs in, which
+  is Claude Code's). Every fix goes through a journal in `.gameoptimizer/` (with the benchmark
   reports and screenshots), shows what it would change with `dry_run`, and `optimizer_undo` restores every byte.
   Add `.gameoptimizer/` to your `.gitignore`. `gameoptimizer.json` (budgets) and `gameoptimizer.baseline.json`
   (accepted findings) sit next to `project.godot` and are meant to be committed.

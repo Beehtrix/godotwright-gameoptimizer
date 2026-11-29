@@ -23,11 +23,16 @@ extends Node
 ##   render_cpu_ms  RenderingServer.get_frame_setup_time_cpu() plus viewport_get_measured_render_time_cpu() of the
 ##                  root and of the SubViewports that update every frame
 ##   gpu_ms         viewport_get_measured_render_time_gpu() of the same viewports
-##   draw_ms        frame_pre_draw to frame_post_draw: render_cpu_ms plus waiting for the GPU and the display
+##   draw_ms        frame_pre_draw to frame_post_draw: render_cpu_ms, the updates no viewport times (particles,
+##                  reflection probes, VoxelGI), and waiting for the GPU and the display
 ##   probe_ms       the probe's own work
 ## Performance.TIME_PROCESS and TIME_PHYSICS_PROCESS (the report's process_ms and physics_ms) are the slowest
 ## frame of the last second, and TIME_PROCESS includes rendering (main/main.cpp), so they cannot split a frame.
 ## The draw calls, objects and primitives of every pass (visible, shadow, canvas) come from viewport_get_render_info.
+##
+## Route positions are world positions. In a game with a floating origin (GOOrigin) the world moves back while the
+## camera travels, so the camera goes to the route position minus the sum of the shifts, and the positions in the
+## report (hitches, each station's camera_pos) are world positions again.
 
 const SETTLE_TIMEOUT_USEC := 30_000_000
 const STATION_SETTLE_TIMEOUT_USEC := 10_000_000
@@ -94,6 +99,8 @@ var _draw_ms: float = 0.0
 var _probe_ms: float = 0.0
 var _parts: Dictionary = {} # this frame's parts, filled at the start of _process
 var _passes: Dictionary = {} # this frame's passes, filled by _record
+# The game's GOOrigin in the measuring camera's viewport, or null. Untyped, so one that was freed reads as gone.
+var _origin: Variant = null
 
 
 func _ready() -> void:
@@ -369,13 +376,45 @@ func _streamers_loading() -> int:
 	return total
 
 
+## Finds the game's floating origin by its methods, not its class (the probe also runs in a project that has only
+## this file; GOStreamer has get_origin_offset() too, but not local_position()): the first one in the viewport of the
+## measuring camera, whose world it moves. Called when the scene is there, at every station and with every viewport
+## rescan, so one the game adds or frees later is seen.
+func _find_origin() -> void:
+	var viewport: Viewport = _camera.get_viewport() if _camera != null and _camera.is_inside_tree() else get_viewport()
+	_origin = null
+	var stack: Array[Node] = [get_tree().root]
+	while not stack.is_empty():
+		var node: Node = stack.pop_back()
+		if node.has_method(&"get_origin_offset") and node.has_method(&"local_position") and node.has_method(&"register_root") \
+				and node.get_viewport() == viewport:
+			_origin = node
+			return
+		stack.append_array(node.get_children())
+
+
+## The sum of the GOOrigin's shifts (global space; zero without one): world position = position now + this.
+func _origin_offset() -> Vector3:
+	if not is_instance_valid(_origin) or not (_origin as Node).is_inside_tree():
+		return Vector3.ZERO
+	var offset: Variant = (_origin as Node).call(&"get_origin_offset")
+	return offset if offset is Vector3 else Vector3.ZERO
+
+
+## A position now as a world position (as the route has them).
+func _world(point: Vector3) -> Vector3:
+	return point + _origin_offset()
+
+
+## Puts the camera at `from`, looking at `to`: world positions, written as positions now (minus the origin's shifts).
 func _look(from: Vector3, to: Vector3) -> void:
-	_camera.global_position = from
+	var offset := _origin_offset()
+	_camera.global_position = from - offset
 	var direction := to - from
 	if direction.length_squared() < 0.000001:
 		return
 	var up := Vector3.UP if absf(direction.normalized().dot(Vector3.UP)) < 0.999 else Vector3.FORWARD
-	_camera.look_at(to, up)
+	_camera.look_at(to - offset, up)
 
 
 func _place_on_path(fraction: float) -> void:
@@ -404,7 +443,7 @@ func _place_at_station(index: int) -> void:
 	elif index + 1 < _stations.size():
 		_look(pos, _stations[index + 1]["pos"])
 	else:
-		_camera.global_position = pos
+		_camera.global_position = pos - _origin_offset()
 
 
 func _compile_count() -> int:
@@ -470,7 +509,7 @@ func _record(frame_ms: float) -> void:
 	_physics_ms.append(Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0)
 	_record_timing()
 	var camera := _camera if _camera != null else get_viewport().get_camera_3d()
-	_positions.append(camera.global_position if camera != null else Vector3.ZERO)
+	_positions.append(_world(camera.global_position) if camera != null else Vector3.ZERO)
 	_loading.append(_streamers_loading())
 	var compiles := _compile_count()
 	_compiles.append(compiles - _last_compiles)
@@ -514,6 +553,8 @@ func _step(now: int, frame_ms: float) -> void:
 					_camera.attributes = scene_camera.attributes
 				get_tree().root.add_child(_camera)
 				_camera.make_current()
+			_find_origin()
+			if _camera != null:
 				if _mode == "fly":
 					_place_on_path(0.0)
 				else:
@@ -545,10 +586,11 @@ func _step(now: int, frame_ms: float) -> void:
 			if _count >= _frames:
 				_finish()
 				return
-			if _mode == "fly":
-				_place_on_path(float(_count) / float(maxi(_frames - 1, 1)))
 			if _count % VIEWPORT_RESCAN_FRAMES == 0:
 				_refresh_viewports()
+				_find_origin()
+			if _mode == "fly":
+				_place_on_path(float(_count) / float(maxi(_frames - 1, 1)))
 		Phase.STATION_SETTLE:
 			_count += 1
 			if _count < STATION_SETTLE_FRAMES:
@@ -582,6 +624,7 @@ func _step(now: int, frame_ms: float) -> void:
 
 
 func _begin_station(now: int) -> void:
+	_find_origin()
 	_place_at_station(_station)
 	_refresh_viewports()
 	_count = 0
@@ -598,6 +641,8 @@ func _end_station() -> void:
 		"primitives": snappedf(_station_prims / maxf(_station_ms.size(), 1.0), 0.1),
 		"timing": _medians(_station_timing),
 		"passes": _station_pass_averages(maxi(_station_ms.size(), 1)),
+		# Where the camera was in the world on the last measured frame: the station's pos, also across origin shifts.
+		"camera_pos": _vec(_positions[_positions.size() - 1]) if not _positions.is_empty() else _vec(_stations[_station]["pos"]),
 	}
 	if _shots != "" and DisplayServer.get_name() != "headless":
 		await RenderingServer.frame_post_draw
@@ -715,6 +760,15 @@ func _finish() -> void:
 		var stats: Dictionary = node.call("get_stats")
 		stats["path"] = str(node.get_path())
 		streamers.append(stats)
+	# The game's floating origin: how often it shifted during the run (about once per far station or per threshold
+	# of flight; once per frame would mean the camera fights it).
+	var origin: Variant = null
+	if is_instance_valid(_origin) and (_origin as Node).is_inside_tree() and (_origin as Node).has_method(&"get_stats"):
+		var origin_stats: Variant = (_origin as Node).call(&"get_stats")
+		if origin_stats is Dictionary:
+			var origin_report: Dictionary = origin_stats
+			origin_report["path"] = str((_origin as Node).get_path())
+			origin = origin_report
 	var version := Engine.get_version_info()
 	var size := get_viewport().get_visible_rect().size
 	var scene := get_tree().current_scene
@@ -743,6 +797,7 @@ func _finish() -> void:
 		"monitors": monitors,
 		"stations": _station_reports,
 		"streamers": streamers,
+		"origin": origin,
 		"warnings": Array(_warnings),
 	}
 	var base := _out.get_base_dir()

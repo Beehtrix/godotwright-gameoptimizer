@@ -152,6 +152,40 @@ test("bound: unknown, with the reason, where the run cannot tell", () => {
   assert.equal(classifyFrame(null, { unknown: null, intervals: [] }).label, "unknown (no timing)");
 });
 
+test("bound: time in RenderingServer.draw outside the measured viewports is a part of the frame, not scripts or 'outside the engine'", () => {
+  // 4 ms of script and 4 of CPU rendering against 6 ms of GPU, but 11 ms in the draw: 7 ms of it no viewport timed
+  // (particles, reflection probes, VoxelGI, the GPU fence, the present). That is the largest part: not script-bound.
+  let v = one(parts(15, { gpu: 6, script: 4, render: 4, draw: 11 }));
+  assert.equal(v.label, "unknown (in draw)");
+  assert.equal(v.reason, "in draw");
+  assert.match(v.rule, /^the largest part of the frame is in RenderingServer\.draw outside the measured viewports \(GPU 6 ms, CPU 8 ms of 15 ms\): 7 ms there \(47%\)/);
+  assert.match(v.rule, /reflection probes that update every frame, GPU particles, VoxelGI/);
+  assert.deepEqual([v.ms.wait, v.shares.wait], [7, 0.47]);
+  // 12 ms in the draw, 3 of them measured: time in the engine, not "waiting outside the engine".
+  v = one(parts(15, { gpu: 6, script: 2, render: 3, draw: 12 }));
+  assert.equal(v.label, "unknown (in draw)");
+  assert.match(v.rule, /: 8 ms there \(53%\) is more than waiting for the GPU's measured 6 ms explains/);
+  assert.doesNotMatch(v.rule, /outside the engine/);
+  // A CPU that waits for a GPU busy with work the viewports timed: the wait is the GPU's, so GPU-bound.
+  v = one(parts(10, { gpu: 9, script: 0.5, render: 0.5, draw: 9.5 }));
+  assert.equal(v.bound, "gpu");
+  // A small wait changes nothing.
+  assert.equal(one(parts(12, { gpu: 4, script: 9, physics: 1, render: 1.5, draw: 2 })).bound, "script");
+  assert.equal(one(parts(12, { gpu: 5, script: 2, physics: 1, render: 8, draw: 8.5 })).bound, "cpu-render");
+  assert.equal(one(parts(12, { gpu: 4, script: 1, physics: 8, render: 2, draw: 2.5 })).bound, "physics");
+  // Pinned to the display, the CPU waits in the draw for the present: still vsync.
+  assert.equal(one(parts(16.67, { gpu: 5, script: 2, render: 2, draw: 13 })).bound, "vsync");
+  // Time outside the process step, the physics step and the draw is still unexplained, and the rule says how much.
+  v = one(parts(20, { gpu: 3, script: 2, render: 2, draw: 3 }));
+  assert.equal(v.label, "unknown (unexplained)");
+  assert.match(v.rule, /: 15 ms is outside the process step, the physics step and the draw, waiting outside the engine \(driver, compositor, operating system\)$/);
+  // Over the stations: the reason is named in the summary.
+  const draw = parts(15, { gpu: 6, script: 4, render: 4, draw: 11 });
+  const b = frameBound(report({ stations: [draw, draw] }));
+  assert.deepEqual([b.bound, b.label, b.reasons], ["unknown", "unknown (in draw)", ["in draw"]]);
+  assert.match(b.text, /^Bound unknown \(in draw\) at 2 of 2 stations/);
+});
+
 test("bound: the summary over the stations names the bound, its share of the stations and what matters for it", () => {
   const gpu = parts(10, { gpu: 9, script: 2, render: 2 });
   const script = parts(12, { gpu: 4, script: 9, render: 1 });

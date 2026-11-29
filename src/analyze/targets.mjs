@@ -43,6 +43,32 @@ export function exportPresets(project) {
 const presetEvidence = (list) => list.map((p) => ({ file: "export_presets.cfg", preset: p.name, platform: p.platform }));
 const MOBILE_PLATFORMS = new Set(["Android", "iOS", "visionOS"]);
 
+/**
+ * Whether a preset ships S3TC/BPTC textures, from the exporters' get_preset_features (Godot 4.3 and 4.5):
+ * Windows Desktop and Linux ("Linux/X11" before 4.3) with texture_format/s3tc_bptc (default true), macOS with
+ * binary_format/architecture universal or x86_64 (default universal), Web with vram_texture_compression/for_desktop
+ * (default true). Android, iOS and visionOS push only ETC2/ASTC. A platform this list does not know counts as one
+ * that may.
+ */
+function presetShipsS3tc(p) {
+  if (MOBILE_PLATFORMS.has(p.platform)) return false;
+  if (p.platform === "Windows Desktop" || p.platform === "Linux" || p.platform === "Linux/X11") return p.option("texture_format/s3tc_bptc") !== false;
+  if (p.platform === "macOS") return p.option("binary_format/architecture") !== "arm64";
+  if (p.platform === "Web") return p.option("vram_texture_compression/for_desktop") !== false;
+  return true;
+}
+
+/**
+ * Whether the game exports S3TC/BPTC (desktop) textures: true when a preset of export_presets.cfg does, false when
+ * the file has presets and none does (an Android-only game), undefined without presets. The settings rule and the
+ * textures fix only ask for rendering/textures/vram_compression/import_s3tc_bptc when it is not false.
+ */
+export function exportsDesktop(project) {
+  const presets = exportPresets(project);
+  if (!presets.length) return undefined;
+  return presets.some(presetShipsS3tc);
+}
+
 /** Why ETC2/ASTC import is needed for this target, or null: Godot refuses the export without it (export plugins). */
 export function etc2Need(project, target) {
   if (project.setting("rendering/textures/vram_compression/import_etc2_astc") === true) return null;
@@ -204,8 +230,17 @@ export function analyze(project, ctx = {}) {
     if (big.length) {
       big.sort((a, b) => b.vram - a.vram);
       const mb = (b) => Math.round((b / 1048576) * 10) / 10;
-      const in3d = big.some((t) => t.in3d);
-      out.push({ id: "target/mobile-texture-size", severity: big.some((t) => Math.max(t.width, t.height) > 4096) ? "medium" : "low", category: "memory", title: `${big.length} textures are larger than 2048 pixels on a phone build`, detail: `On phones the GPU shares memory with the CPU and the OS, and a phone screen rarely shows more than 2048 texels of one texture across. A 4096 texture costs four times the memory of a 2048 one. Cap them with process/size_limit = 2048 in the import settings${in3d ? " (the textures fix does it for textures on 3D materials; re-import after)" : ""}, or split them.`, evidence: big.slice(0, 8).map((t) => ({ file: t.path, size: `${t.width}x${t.height}`, vram_mb: mb(t.vram), in3d: t.in3d })), metric: { textures: big.length, vram_mb: mb(big.reduce((a, t) => a + t.vram, 0)) }, fix: in3d ? { fix: "textures", size_limit: 2048 } : null, risk: "visual" });
+      // The textures fix caps only what it edits (fixTextures): imported with the texture importer, used in 3D.
+      const fixable = big.some((t) => t.imported && t.in3d && t.importer === "texture");
+      const direct = big.filter((t) => t.direct).length;
+      const fresh = big.filter((t) => !t.direct && !t.imported).length;
+      const all = direct === big.length;
+      const what = [
+        direct ? ` ${all ? (direct === 1 ? "It is a DDS or KTX file" : "They are DDS or KTX files") : direct === 1 ? "One is a DDS or KTX file" : `${direct} are DDS or KTX files`}: Godot loads those as they are, with no import settings, so export ${direct === 1 ? "it" : "them"} again at 2048 pixels or less.` : "",
+        all ? "" : ` Cap ${direct ? "the others" : "them"} with process/size_limit = 2048 in the import settings${fixable ? " (the textures fix does it for imported textures on 3D materials; re-import after)" : ""}, or split them.`,
+        fresh ? ` ${fresh === 1 ? "One has" : `${fresh} have`} no .import file yet: import the project first (godot --headless --import), then cap ${fresh === 1 ? "it" : "them"}.` : "",
+      ].join("");
+      out.push({ id: "target/mobile-texture-size", severity: big.some((t) => Math.max(t.width, t.height) > 4096) ? "medium" : "low", category: "memory", title: `${big.length} textures are larger than 2048 pixels on a phone build`, detail: `On phones the GPU shares memory with the CPU and the OS, and a phone screen rarely shows more than 2048 texels of one texture across. A 4096 texture costs four times the memory of a 2048 one.${what}`, evidence: big.slice(0, 8).map((t) => ({ file: t.path, size: `${t.width}x${t.height}`, vram_mb: mb(t.vram), in3d: t.in3d })), metric: { textures: big.length, vram_mb: mb(big.reduce((a, t) => a + t.vram, 0)) }, fix: fixable ? { fix: "textures", size_limit: 2048 } : null, risk: "visual" });
     }
   }
 

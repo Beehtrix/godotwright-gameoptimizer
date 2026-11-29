@@ -6,12 +6,13 @@ extends Node
 ## rounded to whole cells, in one physics frame.
 ##
 ## What moves: the parent's Node3D children (also those below plain Node containers), nodes in the group
-## "go_origin" and nodes given to register_root(); not the ones in the group "go_origin_skip". A node in the group
-## "go_origin_shift" with a shift_origin(offset) method (GOStreamer) is told instead of moved, so it keeps its own
-## coordinates. Rigid bodies keep their velocity, kinematic bodies (characters, platforms) do not get the jump as a
-## velocity, world-space particles start again at their emitter, navigation agents keep their target, and physics
-## interpolation is reset. Positions the game keeps itself (waypoints, saves, network state) are the game's: listen
-## to origin_shifted, or keep them in world space with world_position() and local_position().
+## "go_origin" and nodes given to register_root(); not the ones in the group "go_origin_skip" or below one. A node in
+## the group "go_origin_shift" with a shift_origin(offset) method (GOStreamer) is told instead of moved, so it keeps
+## its own coordinates (not when it is in or below "go_origin_skip"). Rigid bodies keep their velocity, kinematic
+## bodies (characters, platforms) do not get the jump as a velocity, world-space particles start again at their
+## emitter, navigation agents keep their target, and physics interpolation is reset. Positions the game keeps itself
+## (waypoints, saves, network state) are the game's: listen to origin_shifted, or keep them in world space with
+## world_position() and local_position().
 
 ## The world moved back by `offset` (global space): what was at offset is at 0,0,0 now.
 signal origin_shifted(offset: Vector3)
@@ -31,7 +32,8 @@ signal origin_shifted(offset: Vector3)
 ## Look at the focus every physics frame. Off: nothing shifts unless check() or shift() is called.
 @export var enabled: bool = true
 ## A global shader uniform (vec3, Project Settings > Shader Globals) kept at the sum of the shifts, so world-space
-## shaders (triplanar textures, noise, water) can add it back. Empty: none.
+## shaders (triplanar textures, noise, water) can add it back. Empty: none. A name the project does not have is not
+## set (with one warning).
 @export var shader_global: StringName = &""
 
 const GROUP_ROOT := &"go_origin"
@@ -60,6 +62,8 @@ var _shifts: int = 0
 var _last_ms: float = 0.0
 var _max_ms: float = 0.0
 var _last: Dictionary = {}
+# The shader_global the warning about a missing global was given for (once per name).
+var _warned_global: StringName = &""
 
 
 func _ready() -> void:
@@ -220,7 +224,7 @@ func shift(offset: Vector3) -> void:
 		node.reset_physics_interpolation()
 
 	_offset += offset
-	if shader_global != &"" and RenderingServer.global_shader_parameter_get_list().has(shader_global):
+	if _has_shader_global():
 		RenderingServer.global_shader_parameter_set(shader_global, _offset)
 	_shifts += 1
 	_last_ms = float(Time.get_ticks_usec() - start) / 1000.0
@@ -271,6 +275,20 @@ func get_stats() -> Dictionary:
 			"max_shift_ms": _max_ms, "last": _last.duplicate()}
 
 
+## True when shader_global names a global shader uniform of the project: Project Settings > Shader Globals, which
+## the engine loads at start (shader_globals/<name>). Not RenderingServer.global_shader_parameter_get_list(): outside
+## the editor it only prints an error and returns nothing (material_storage.cpp, Godot 4.3 to 4.7).
+func _has_shader_global() -> bool:
+	if shader_global == &"":
+		return false
+	if ProjectSettings.has_setting("shader_globals/" + str(shader_global)):
+		return true
+	if _warned_global != shader_global:
+		_warned_global = shader_global
+		push_warning("GOOrigin: shader_global \"%s\" is not in Project Settings > Shader Globals, so it is not set" % shader_global)
+	return false
+
+
 func _focus_node() -> Node3D:
 	if not focus.is_empty():
 		var node := get_node_or_null(focus) as Node3D
@@ -298,11 +316,11 @@ func _find_roots() -> void:
 	var shifters: Array[Node] = []
 	if is_inside_tree():
 		for node: Node in get_tree().get_nodes_in_group(GROUP_ROOT):
-			if node is Node3D:
+			if node is Node3D and not _skipped(node, parent):
 				candidates.append(node as Node3D)
-		# Only the streamers of this world (not one in a SubViewport elsewhere).
+		# Only the streamers of this world (not one in a SubViewport elsewhere), and not one that is skipped.
 		for node: Node in get_tree().get_nodes_in_group(GROUP_SHIFT):
-			if node.has_method(&"shift_origin") and parent != null and parent.is_ancestor_of(node):
+			if node.has_method(&"shift_origin") and parent != null and parent.is_ancestor_of(node) and not _skipped(node, parent):
 				shifters.append(node)
 	var all: Dictionary = {}
 	for node: Node3D in candidates:
@@ -322,6 +340,17 @@ func _find_roots() -> void:
 		if not done.has(node) and not _follows(node, all):
 			done[node] = true
 			_told.append(node)
+
+
+## True when `node`, or a node above it below `top` (`top` itself is not looked at), is in the group go_origin_skip:
+## that node stays where it is with everything below it. Without `top` (null) up to the root.
+func _skipped(node: Node, top: Node) -> bool:
+	var at: Node = node
+	while at != null and at != top:
+		if at.is_in_group(GROUP_SKIP):
+			return true
+		at = at.get_parent()
+	return false
 
 
 ## The parent's Node3D children, and those of plain Node containers among them (an "Enemies" Node).

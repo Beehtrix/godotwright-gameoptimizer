@@ -13,6 +13,7 @@ A call without `project` uses `$GAMEOPTIMIZER_PROJECT`, else the current folder.
 
 0. `optimizer_status {project}`: whether Godot is found, the runtime kit and whether it is current, the fixes in the
    journal, the runs and the baseline, and `next`, the call to make now. Continue from there instead of starting over.
+   Pass `baseline` when yours has another label (it finds `fly-baseline` or `mobile-baseline` by itself).
 1. `optimizer_audit {project, cell_size?: number, target?: string}`. Optionally set `cell_size` in metres to control
    cost-map resolution; the default is chosen from world size. Pass `target` (`mobile`, `web`, `steamdeck`, `vr`)
    when the game ships there. Read `findings` (ranked, with evidence) and `plan.steps`.
@@ -32,7 +33,8 @@ A call without `project` uses `$GAMEOPTIMIZER_PROJECT`, else the current folder.
    the frame, the next fix should cut the part it names.
 5. To undo explicitly, call `optimizer_undo {project, id?: number}`. Omit `id` to undo the latest
    journal entry. A supplied ID must be a positive integer that exists in the journal; invalid
-   or unknown IDs return errors.
+   or unknown IDs return errors. A refused undo (a later fix changed the same files, or a file the fix wrote was
+   edited since) is an error too, with the reason; `force: true` overrides only the edited-files refusal.
 6. For findings without a fix, call `optimizer_explain {topic: "<finding id>"}` and change the code or content
    yourself. Re-run the audit: the finding should be gone.
 
@@ -61,8 +63,10 @@ world is built by scripts. Then:
   `lod_bias` key of the quality tiers over raising it in the scene.
 - `cell_size`: the default follows the size of the world. Smaller cells cull better and load in smaller steps, but
   mean more draw calls and more files. 64 m for dense towns, 128 to 256 m for forests and terrain.
-- `load_radius` (partition): at least 2 cells. Things that must exist far away (gameplay, not looks) should stay
-  out of the containers, or be reached through `GOStreamer.load_all_blocking()`.
+- `load_radius` (partition): at least 2 cells. Things that must exist far away (gameplay, not looks) stay out of
+  the containers: put them under another parent before the fix (it also leaves alone nodes that a connection, a
+  NodePath or a unique name refers to). `GOStreamer.load_all_blocking()` is for baking and tests: while the streamer
+  runs it unloads the chunks out of range again on the next frame (call `stop()` first to keep them).
 - `instancing` is optional: Forward+ already batches identical meshes. Apply it when node count or load time is
   the problem (tens of thousands of identical props), and keep it only if `optimizer_compare` agrees.
 - `stand_ins: false` (partition) keeps large objects as real nodes in far chunks instead of MultiMesh stand-ins:

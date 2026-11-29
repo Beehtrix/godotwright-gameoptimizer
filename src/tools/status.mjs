@@ -190,10 +190,56 @@ function freeLabel(runs, base) {
   for (let i = 2; ; i++) if (!have.has(`${base}-${i}`)) return `${base}-${i}`;
 }
 
+const RENDERERS = ["forward_plus", "mobile", "gl_compatibility"];
+const sceneOf = (project, r) => (typeof r?.scene === "string" && r.scene ? project.rel(r.scene) : null);
+
+/**
+ * The optimizer_bench inputs that measure like a baseline run: its scene (when not the main scene), mode, renderer
+ * (when not the project's), resolution (when not the project's viewport size), quality tier and headless, as its
+ * report records them. A run made with them is compared with the baseline like for like.
+ */
+function likeBaseline(project, r = {}) {
+  const out = {};
+  const scene = sceneOf(project, r);
+  if (scene && scene !== project.mainScene) out.scene = scene;
+  if (r.mode === "fly") out.mode = "fly";
+  if (RENDERERS.includes(r.renderer) && r.renderer !== project.renderer) out.renderer = r.renderer;
+  const size = [project.setting("display/window/size/viewport_width") ?? 1152, project.setting("display/window/size/viewport_height") ?? 648];
+  const res = r.resolution;
+  if (Array.isArray(res) && res.length === 2 && res.every((v) => Number.isInteger(v) && v > 0) && (res[0] !== size[0] || res[1] !== size[1])) out.resolution = `${res[0]}x${res[1]}`;
+  if (typeof r.tier === "string" && r.tier) out.tier = r.tier;
+  if (r.display?.headless === true) out.headless = true;
+  return out;
+}
+
+/**
+ * How a run was set up differently from the baseline, in words (empty when alike): what optimizer_bench can set
+ * (scene, mode, renderer, resolution, tier, headless). A tier only counts when both runs had one: the install fix
+ * brings GOQuality, and with it a tier, into a game that had none.
+ */
+function setupDiff(project, a, b) {
+  const out = [];
+  const pair = (what, x, y) => out.push(`${what} ${x} and ${y}`);
+  const [sa, sb] = [sceneOf(project, a), sceneOf(project, b)];
+  if (sa && sb && sa !== sb) pair("scene", sa, sb);
+  // A baseline without a route ("scene") cannot be repeated by mode; compare's own warning still says so.
+  if ((a.mode === "stations" || a.mode === "fly") && b.mode && a.mode !== b.mode) pair("mode", a.mode, b.mode);
+  if (a.renderer && b.renderer && a.renderer !== b.renderer) pair("renderer", a.renderer, b.renderer);
+  if (Array.isArray(a.resolution) && Array.isArray(b.resolution) && a.resolution.join("x") !== b.resolution.join("x")) pair("resolution", a.resolution.join("x"), b.resolution.join("x"));
+  if (a.tier && b.tier && a.tier !== b.tier) pair("tier", a.tier, b.tier);
+  if (!!a.display?.headless !== !!b.display?.headless) out.push(a.display?.headless ? "the baseline ran headless" : "the run ran headless");
+  return out;
+}
+
+// What can be tuned when a fix helps in one place and hurts in another (the optimizer_fix inputs it reads).
+const TUNE = { ranges: "pixels", instancing: "pixels, cell_size, min_count", partition: "load_radius, far_radius, cell_size, pixels", policy: "pixels", textures: "size_limit", audio: "min_seconds", physics: "max_steps", origin: "threshold" };
+const undoText = (e) => `optimizer_undo {"id": ${e.id}}`;
+
 /** The single next step, from the state: a ready tool call with the reason. */
-function nextStep(s, project, runs, journal) {
+function nextStep(s, project, runs, journal, { baseLabel = "baseline", godot } = {}) {
   const call = (tool, args, why, then) => {
-    const full = { project: project.root, ...args };
+    // A bench call carries the Godot binary status was given, so the call runs where status found Godot.
+    const full = { project: project.root, ...args, ...(tool === "optimizer_bench" && godot ? { godot } : {}) };
     return { tool, args: full, why, cli: cliLine(tool, full), ...(then ? { then: { tool: then.tool, args: { project: project.root, ...then.args } } } : {}) };
   };
   const noGodot = s.godot.path ? "" : " It needs Godot 4: pass `godot` or set GODOT.";
@@ -202,32 +248,67 @@ function nextStep(s, project, runs, journal) {
     return call("optimizer_fix", { fix: "install" }, `The runtime kit in addons/gameoptimizer is not this optimizer's (${what}). Update it before measuring: the probe is part of it. quality_tiers.json is kept.`);
   }
   if (s.policy.stale || s.policy.script_missing) return call("optimizer_fix", { fix: "policy", ...(typeof s.policy.pixels === "number" ? { pixels: s.policy.pixels } : {}) }, "GOWorldPolicy is registered but its script is missing or older than this optimizer's.");
-  const base = runs.find((r) => r.label === "baseline" && r.report);
+  const base = runs.find((r) => r.label === baseLabel && r.report);
   if (!base) {
     if (!s.godot.path) return call("optimizer_audit", {}, journal.length ? "Fixes are applied but nothing was measured. The audit says what is left; a baseline run needs Godot 4: pass `godot` or set GODOT." : "Start here: findings and a plan, no Godot needed. Measuring needs Godot 4: pass `godot` or set GODOT.");
     const why = journal.length ? "No baseline run, and fixes are already applied: this baseline includes them (undo them first to measure what they gain)." : "No baseline yet: measure the game before the first fix, so every fix can be judged (optimizer_audit first if you have not read its plan).";
-    return call("optimizer_bench", { label: "baseline" }, why);
+    return call("optimizer_bench", { label: baseLabel }, why);
   }
+  const like = likeBaseline(project, base.report);
   const last = runs[runs.length - 1];
   const pending = journal.filter((e) => Date.parse(e.time) > last.mtime);
   if (pending.length) {
     const label = freeLabel(runs, `after-${pending[pending.length - 1].fix}`);
-    const args = { label, ...(base.report.mode === "fly" ? { mode: "fly" } : {}), ...(pending.some((e) => REIMPORT.has(e.fix)) ? { reimport: true } : {}) };
-    return call("optimizer_bench", args, `${pending.map((e) => e.fix).join(", ")} applied after the last run: measure on the baseline's route, then compare.${noGodot}`, { tool: "optimizer_compare", args: { baseline: "baseline", run: label } });
+    const args = { label, ...like, ...(pending.some((e) => REIMPORT.has(e.fix)) ? { reimport: true } : {}) };
+    return call("optimizer_bench", args, `${pending.map((e) => e.fix).join(", ")} applied after the last run: measure like ${baseLabel} (its scene, route, mode and settings), then compare.${noGodot}`, { tool: "optimizer_compare", args: { baseline: baseLabel, run: label } });
   }
-  if (last === base) return call("optimizer_audit", {}, "The baseline is measured and nothing changed since: take the next step of the audit's plan, one optimizer_fix at a time.");
-  // The fixes the last run is the first to see. None left means they were undone (or the run only repeated one).
-  const prev = runs[runs.length - 2];
+  if (last === base) return call("optimizer_audit", {}, `${baseLabel} is measured and nothing changed since: take the next step of the audit's plan, one optimizer_fix at a time.`);
+  // The fixes the last run is the first to see: those after the run before it that can be judged (the baseline, or
+  // a run measured like it). None left means they were undone (or the run only repeated one).
+  const alike = (r) => r === base || (r.report && !setupDiff(project, base.report, r.report).length);
+  const prev = runs.slice(0, -1).reverse().find(alike) ?? base;
   const measured = journal.filter((e) => Date.parse(e.time) > prev.mtime);
-  const c = s.last_compare;
-  if (c?.performance === "worse" && measured.length) {
-    const fix = measured[measured.length - 1];
-    return call("optimizer_undo", { id: fix.id }, `${c.run} is slower than the baseline (${c.verdict}): undo ${fix.fix} (journal ${fix.id}), or tune it and measure again.`);
-  }
-  if (c?.visual === "changed" && measured.length) return call("optimizer_compare", { baseline: "baseline", run: c.run }, `${c.run} is not slower, but the picture changed at some stations: look at their screenshots before keeping ${measured[measured.length - 1].fix}.`);
   if (!measured.length) return call("optimizer_audit", {}, `No fix is applied since the run before ${last.label} (undone, or a repeated run): take the next step of the audit's plan.`);
-  const judged = c ? ` against the baseline: ${c.verdict} (frame times ${c.performance})` : " is measured";
-  return call("optimizer_audit", {}, `${last.label}${judged}. Keep ${measured.map((e) => e.fix).join(", ")} and take the next step of the audit's plan.`);
+  const fix = measured[measured.length - 1];
+  const names = measured.map((e) => e.fix).join(", ");
+  const tune = TUNE[fix.fix] ? ` (${TUNE[fix.fix]})` : "";
+  const remeasure = (why) => {
+    const label = freeLabel(runs, `after-${fix.fix}`);
+    return call("optimizer_bench", { label, ...like }, `${why} Measure again like ${baseLabel}, then compare before keeping ${names}.${noGodot}`, { tool: "optimizer_compare", args: { baseline: baseLabel, run: label } });
+  };
+  // A run that cannot be judged, or was not measured like the baseline, says nothing about the fix yet.
+  if (!last.report) return remeasure(`${last.label} has no readable report.`);
+  const diff = setupDiff(project, base.report, last.report);
+  if (diff.length) return remeasure(`${last.label} was not measured like ${baseLabel} (${diff.join("; ")}): the numbers are not comparable.`);
+  const c = s.last_compare;
+  if (!c) return call("optimizer_compare", { baseline: baseLabel, run: last.label }, `${last.label} could not be judged against ${baseLabel} (see notes): compare them before keeping ${names}.`);
+  const verdict = `${c.run} against ${baseLabel}: ${c.verdict}.`;
+  if (c.adapter_differs) return call("optimizer_compare", { baseline: baseLabel, run: c.run }, `${verdict} The two runs used different GPUs, so the numbers are not comparable: measure ${baseLabel} again on this machine (undo ${names} first, then apply it again and measure) before keeping it.`);
+  if (c.performance === "worse") return call("optimizer_undo", { id: fix.id }, `${c.run} is slower than ${baseLabel} (${c.verdict}): undo ${fix.fix} (journal ${fix.id}), or tune it${tune} and measure again.`);
+  // Faster in one place and slower in another, or more hitches: not a keep. Look, then tune or undo.
+  if (c.performance === "mixed" || c.hitches === "worse") return call("optimizer_compare", { baseline: baseLabel, run: c.run }, `${verdict} Do not keep ${fix.fix} yet: the hitches are listed in ${relative(project.root, last.file).replace(/\\/g, "/")} (where, and what was loading). ${tune ? `Tune it${tune} and measure again, or undo it` : "Undo it"}: ${undoText(fix)}.`);
+  if (c.visual === "changed") return call("optimizer_compare", { baseline: baseLabel, run: c.run }, `${c.run} is not slower, but the picture changed at some stations: look at their screenshots before keeping ${fix.fix}.`);
+  if (c.performance === "same") {
+    const also = c.improved?.length ? ` Better without the frame times: ${c.improved.join(", ")}; keep ${fix.fix} only when that is the goal.` : "";
+    return call("optimizer_undo", { id: fix.id }, `${verdict} ${names} bought nothing the frame times show: undo it (journal ${fix.id}), or keep it only for a reason they do not show.${also}`);
+  }
+  if (c.visual !== "same") return call("optimizer_compare", { baseline: baseLabel, run: c.run }, `${verdict} Only the frame times are judged. Before keeping ${fix.fix}, check the picture: measure ${baseLabel} and a run after the fix in stations mode with a display (${undoText(fix)} to measure without it, then apply it again), or look at the game.`);
+  return call("optimizer_audit", {}, `${verdict} Keep ${names} and take the next step of the audit's plan.`);
+}
+
+/**
+ * The baseline run of status: `asked` when given. Else one of the runs whose label is or ends in "baseline" (the
+ * fix-stutter and optimize-for-mobile prompts measure fly-baseline and mobile-baseline): the newest run when it is
+ * one, else the newest that the newest run was measured like, else "baseline", else the newest of them.
+ */
+function pickBaseline(project, runs, asked) {
+  if (asked) return asked;
+  const bases = runs.filter((r) => r.report && /(^|[-_.])baseline$/.test(r.label));
+  if (!bases.length) return "baseline";
+  const last = runs[runs.length - 1];
+  if (bases.includes(last)) return last.label;
+  const like = last?.report ? [...bases].reverse().find((b) => !setupDiff(project, b.report, last.report).length) : null;
+  return (like ?? bases.find((b) => b.label === "baseline") ?? bases[bases.length - 1]).label;
 }
 
 export async function status(a = {}) {
@@ -242,6 +323,8 @@ export async function status(a = {}) {
   const godot = await godotState(a.godot, !!a.probe_godot);
   const journal = journalEntries(project);
   const runs = benchRuns(project);
+  const baseLabel = pickBaseline(project, runs, typeof a.baseline === "string" && a.baseline.trim() ? a.baseline.trim() : undefined);
+  const base = runs.find((r) => r.label === baseLabel && r.report);
   const s = {
     project: { root: project.root, name: project.name, engine: project.engineVersion, renderer: project.renderer, main_scene: project.mainScene, target },
     godot,
@@ -249,16 +332,30 @@ export async function status(a = {}) {
     policy: policyState(project),
     journal: journal.map((e) => ({ id: e.id, fix: e.fix, time: e.time })),
     bench: runs.map((r) => (r.report ? { label: r.label, time: r.time, p50: r.report.frame_ms?.p50 ?? null, p99: r.report.frame_ms?.p99 ?? null, hitches: r.report.hitch_count ?? null } : { label: r.label, time: r.time, error: r.error })),
-    baseline: runs.some((r) => r.label === "baseline" && r.report),
+    baseline: !!base,
+    baseline_label: base ? baseLabel : null,
     gitignored: gitignored(project.root),
     findings_baseline: findingsBaseline(project),
   };
   // The newest run judged against the baseline, when nothing changed since it ran.
   const last = runs[runs.length - 1];
-  if (s.baseline && last.label !== "baseline" && last.report && !journal.some((e) => Date.parse(e.time) > last.mtime)) {
+  if (base && last !== base && last.report && !journal.some((e) => Date.parse(e.time) > last.mtime)) {
     try {
-      const c = compare(project, "baseline", last.label);
-      s.last_compare = { run: last.label, performance: c.performance, visual: c.visual, verdict: c.verdict };
+      const c = compare(project, baseLabel, last.label);
+      const row = (name) => c.metrics.find((m) => m.metric === name);
+      // Metrics besides the frame times that got better (memory, draw calls, nodes), for a "no measurable change".
+      const improved = c.metrics.filter((m) => !m.metric.startsWith("frame_ms") && m.metric !== "hitches" && m.verdict === "better" && !/ (visible|shadow|canvas) /.test(m.metric)).map((m) => `${m.metric} ${m.before} -> ${m.after}`);
+      s.last_compare = {
+        run: last.label,
+        baseline: baseLabel,
+        performance: c.performance,
+        visual: c.visual,
+        hitches: row("hitches")?.verdict ?? null,
+        verdict: c.verdict,
+        ...(c.performance === "same" && improved.length ? { improved } : {}),
+        ...(c.warnings?.length ? { warnings: c.warnings } : {}),
+        ...(base.report.adapter && last.report.adapter && base.report.adapter !== last.report.adapter ? { adapter_differs: true } : {}),
+      };
     } catch (e) {
       notes.push(`compare ${last.label}: ${e.message}`);
     }
@@ -270,7 +367,7 @@ export async function status(a = {}) {
   const fb = s.findings_baseline;
   if (fb?.gitignored) notes.push(`${BASELINE_FILE} is ignored by git, so CI does not get it and new_only fails there: add !${BASELINE_FILE} to .gitignore and commit it.`);
   if (fb?.legacy) notes.push(`The findings baseline is in ${LEGACY_BASELINE_FILE}, inside the state folder that git leaves out: optimizer_check with save_baseline writes it to ${BASELINE_FILE} at the project root; commit that file.`);
-  s.next = nextStep(s, project, runs, journal);
+  s.next = nextStep(s, project, runs, journal, { baseLabel, godot: typeof a.godot === "string" && a.godot.trim() && !a.godot.includes("${") && godot.path ? godot.path : undefined });
   if (notes.length) s.notes = notes;
   return s;
 }
@@ -285,7 +382,7 @@ function text(r) {
   L.push(`  journal:  ${r.journal.length ? r.journal.map((e) => `${e.id} ${e.fix}`).join(", ") : "no fixes applied"}`);
   const runs = r.bench.slice(-5).map((b) => (b.error ? `${b.label} (unreadable)` : `${b.label} p50 ${b.p50} ms, p99 ${b.p99} ms, ${b.hitches} hitches`));
   L.push(`  bench:    ${r.bench.length ? `${r.bench.length} run${r.bench.length === 1 ? "" : "s"}${r.bench.length > 5 ? ", the last 5" : ""}: ${runs.join("; ")}` : "no runs"}${r.baseline ? "" : "; no baseline"}`);
-  if (r.last_compare) L.push(`  compare:  ${r.last_compare.run} against baseline: ${r.last_compare.verdict}`);
+  if (r.last_compare) L.push(`  compare:  ${r.last_compare.run} against ${r.last_compare.baseline ?? "baseline"}: ${r.last_compare.verdict}`, ...(r.last_compare.warnings ?? []).map((w) => `            ${w}`));
   const fb = r.findings_baseline;
   L.push(`  git:      .gameoptimizer ${r.gitignored ? "is" : "is not"} in .gitignore${fb ? `; findings baseline ${fb.file}${fb.legacy ? " (the old place)" : fb.gitignored ? " is ignored too" : ""}` : ""}`);
   for (const n of r.notes ?? []) L.push(`note: ${n}`);
@@ -299,13 +396,14 @@ export const TOOLS = [
     name: "optimizer_status",
     title: "Where the project stands in the loop",
     description:
-      "Where am I: the project (name, engine, renderer, main scene, target), whether Godot is found (probe_godot also runs it for its version), whether the runtime kit in addons/gameoptimizer is installed and the same as this optimizer's (files changed or missing, autoloads not registered), the GOWorldPolicy state, the fixes in the journal, the benchmark runs with p50, p99 and hitches, whether a baseline exists, whether .gameoptimizer is in .gitignore and the findings baseline (gameoptimizer.baseline.json) is not. Ends with next: the one call to make now, as a ready tool call with the reason (e.g. optimizer_bench baseline, optimizer_bench and optimizer_compare after a fix, optimizer_undo after a regression, optimizer_fix install for an old kit). Reads files only; call it at the start of a session or when unsure what comes next.",
+      "Where am I: the project (name, engine, renderer, main scene, target), whether Godot is found (probe_godot also runs it for its version), whether the runtime kit in addons/gameoptimizer is installed and the same as this optimizer's (files changed or missing, autoloads not registered), the GOWorldPolicy state, the fixes in the journal, the benchmark runs with p50, p99 and hitches, whether a baseline exists (the run labelled baseline or one whose label ends in it, such as fly-baseline: the one the newest run was measured like), whether .gameoptimizer is in .gitignore and the findings baseline (gameoptimizer.baseline.json) is not. Ends with next: the one call to make now, as a ready tool call with the reason: optimizer_bench baseline; after a fix optimizer_bench with the baseline's scene, mode, renderer, resolution, tier and headless, then optimizer_compare; it says keep only on improvement, picture unchanged; optimizer_undo on a regression or no measurable change, a look at the hitches (tune or undo) on mixed or more hitches, a check of the picture when it was not compared, and a new run when the last one was not measured like the baseline; optimizer_fix install for an old kit. Reads files only; call it at the start of a session or when unsure what comes next.",
     inputSchema: {
       type: "object",
       properties: {
         project: projectProp,
         godot: { type: "string", description: "Path of the Godot 4 binary (default: $GODOT, then PATH)." },
         probe_godot: { type: "boolean", description: "Also run `godot --version` (15 s at most) and report the version." },
+        baseline: { type: "string", description: 'Label of the baseline run. Default: "baseline" or a run whose label ends in "baseline" (fly-baseline, mobile-baseline): the newest run when it is one, else the one the newest run was measured like, else "baseline".' },
       },
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

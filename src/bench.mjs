@@ -493,6 +493,7 @@ const UNKNOWN_WHY = {
   "no timing": "the report has no frame timing (made by an older probe): measure again",
   "no GPU time": "no GPU time: the renderer gave no GPU timestamps (Compatibility on OpenGL ES, or the web)",
   unexplained: "most of the frame is outside the measured parts",
+  "in draw": "the largest part of the frame is in RenderingServer.draw outside the measured viewports",
 };
 // The CPU parts in the order that wins a tie: [bound, part, name].
 const CPU_PARTS = [
@@ -526,8 +527,11 @@ function setupOf(report) {
  * measures. Returns {bound, label, reason (unknown only), rule (in words, with the numbers that decided), shares
  * (of the frame time), ms}. The rules, first match wins: the setup (headless, a software renderer, a render thread,
  * no timing); no GPU time; the frame pinned to one or two refresh intervals (or the fps cap) while neither side is
- * busy for 85% of it (vsync); the busier side covers less than half of the frame (unknown); the GPU at least as busy
- * as the CPU (gpu); else the largest CPU part (cpu-render, script, physics).
+ * busy for 85% of it (vsync); neither the GPU nor the main thread (script, physics and the whole draw) covers half of
+ * the frame (unknown, unexplained: the rest is outside the engine); the time in the draw outside the measured
+ * viewports (draw_ms - render_cpu_ms) beyond what waiting for the measured GPU explains (GPU work no viewport times,
+ * the GPU fence, the present) at least the GPU's and the largest CPU part's (unknown, in draw); the GPU at least as
+ * busy as the CPU (gpu); else the largest CPU part (cpu-render, script, physics).
  */
 export function classifyFrame(t, setup) {
   const f = num(t?.frame_ms);
@@ -555,14 +559,28 @@ export function classifyFrame(t, setup) {
       }
     }
   }
-  // The probe's own work is no part of the game's frame.
+  // The probe's own work is no part of the game's frame. The main thread's measured time is the process step, the
+  // physics step and the whole draw: `wait` (the draw outside the measured viewports) is time in the engine too.
   const game = Math.max(f - part.probe, 0.001);
-  if (busy < EXPLAINED * game) return out("unknown", `${UNKNOWN_WHY.unexplained} (${both} of ${ms(f)}): the rest is waiting outside the engine (driver, compositor, operating system)`, "unexplained");
+  const mainThread = part.script + part.physics + part.draw;
+  if (Math.max(part.gpu, mainThread) < EXPLAINED * game) {
+    const outside = Math.max(game - mainThread, 0);
+    return out("unknown", `${UNKNOWN_WHY.unexplained} (${both} of ${ms(f)}): ${ms(outside)} is outside the process step, the physics step and the draw, waiting outside the engine (driver, compositor, operating system)`, "unexplained");
+  }
+  const top = CPU_PARTS.map(([bound, key, name]) => ({ bound, name, value: part[key] })).sort((x, y) => y.value - x.value)[0];
+  // Time in RenderingServer.draw that no viewport measured: particles, reflection probes and VoxelGI are updated
+  // there before the viewports draw (their GPU work has no viewport timestamp), and end_frame waits for the GPU's
+  // fence and the present after them. A CPU that waits for a GPU busy with what the viewports timed waits about
+  // gpu - cpu per frame; what is left of the wait is time no part explains. When that is as large as the GPU's time
+  // and the largest CPU part, cutting scripts or draw calls is not the answer.
+  const untimed = wait - Math.max(part.gpu - cpu, 0);
+  if (untimed >= top.value && untimed >= part.gpu) {
+    return out("unknown", `${UNKNOWN_WHY["in draw"]} (${both} of ${ms(f)}): ${ms(untimed)} there (${share(untimed / f)}) is more than waiting for the GPU's measured ${ms(part.gpu)} explains, and as much as the GPU's time and the largest CPU part (${top.name}: ${ms(top.value)}) or more. It is GPU work no viewport times (reflection probes that update every frame, GPU particles, VoxelGI), the CPU updating them, the wait for the GPU fence, or the present`, "in draw");
+  }
   if (part.gpu >= cpu) {
     const close = cpu >= CLOSE * part.gpu ? "; the CPU is close behind: both matter" : "";
     return out("gpu", `GPU ${ms(part.gpu)} of the ${ms(f)} frame (${share(part.gpu / f)}), more than the CPU's ${ms(cpu)} (script ${ms(part.script)}, physics ${ms(part.physics)}, rendering ${ms(part.render_cpu)}): the CPU waits for the GPU${close}`);
   }
-  const top = CPU_PARTS.map(([bound, key, name]) => ({ bound, name, value: part[key] })).sort((x, y) => y.value - x.value)[0];
   const close = part.gpu >= CLOSE * cpu ? "; the GPU is close behind: both matter" : "";
   return out(top.bound, `CPU ${ms(cpu)} of the ${ms(f)} frame (${share(cpu / f)}), more than the GPU's ${ms(part.gpu)}; the largest CPU part is ${top.name}: ${ms(top.value)} (${share(top.value / f)})${close}`);
 }

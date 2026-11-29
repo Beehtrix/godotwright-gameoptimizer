@@ -15,7 +15,7 @@ import { analyze as analyzeEnvironment } from "./analyze/environment.mjs";
 import { analyze as analyzeCanvas } from "./analyze/canvas.mjs";
 import { analyze as analyzePhysics } from "./analyze/physics.mjs";
 import { analyze as analyzeLoadTime } from "./analyze/loadtime.mjs";
-import { analyze as analyzeTargets } from "./analyze/targets.mjs";
+import { analyze as analyzeTargets, exportsDesktop } from "./analyze/targets.mjs";
 import { analyze as analyzeExport } from "./analyze/export.mjs";
 import { analyze as analyzeRuntime } from "./analyze/runtime.mjs";
 import { runBound } from "./bench.mjs";
@@ -89,8 +89,9 @@ export function audit(root, options = {}) {
   if (!openWorld && scripts.findings.some((f) => f.id === "script/mesh-node-per-object" || f.id === "script/mesh-built-on-main-thread")) openWorld = true; // a world built from code
   const hasQualityKit = project.exists("addons/gameoptimizer/go_quality.gd");
   // What the settings rules saw: the settings fix recommends from the same (audit().ctx), so it writes what
-  // settings/recommended lists.
-  const settingsCtx = { is3d, openWorld, manyBodies, hasQualityKit, target };
+  // settings/recommended lists. exportsDesktop (only with export presets): whether one ships S3TC/BPTC textures.
+  const desktop = exportsDesktop(project);
+  const settingsCtx = { is3d, openWorld, manyBodies, hasQualityKit, target, ...(desktop === undefined ? {} : { exportsDesktop: desktop }) };
   findings.push(...analyzeSettings(project, settingsCtx));
   findings.push(...analyzeShaders(project));
   const ctx = { is3d, openWorld, manyBodies, hasQualityKit, target, config, world, scenes: flats };

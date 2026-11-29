@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { demo, call } from "./helpers.mjs";
-import { findGodot } from "../src/bench.mjs";
+import { bench, findGodot, wrapDisplay } from "../src/bench.mjs";
 import { census } from "../src/census.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -52,6 +52,15 @@ test("runtime kit self-test in Godot (headless)", { skip, timeout: 300_000 }, ()
     // The floating origin and the generator sources ran (their checks are part of the self-test).
     assert.match(out, /PASS origin: a 2 km flight shifts/);
     assert.match(out, /PASS a source loads the cells within its radius/);
+    // The probe's camera with a GOOrigin, the skip group for streamers, shader_global, and Godot 4.7's
+    // Texture2D.get_format() answering Image.FORMAT_MAX for classes that do not override it.
+    assert.match(out, /PASS origin: the probe's camera sees every station where the route has it/);
+    assert.match(out, /PASS origin: the probe's flight shifts about once per threshold/);
+    assert.match(out, /PASS origin: a GOStreamer in go_origin_skip, or below a skipped node, is not told/);
+    assert.match(out, /PASS origin: shader_global is set when the project has that global shader uniform/);
+    assert.match(out, /PASS census: an AtlasTexture is in the format of its compressed atlas/);
+    assert.match(out, /PASS census: a generated texture has a real format or none/);
+    assert.deepEqual(out.split("\n").filter((l) => /should never be used outside the editor/.test(l)), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -70,6 +79,92 @@ test("floating origin with Jolt Physics: bodies, platforms and streamers come th
     assert.deepEqual(clean(out).filter((l) => /SCRIPT ERROR/.test(l)), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shader_global with a display: a shift sets the global without the editor-only RenderingServer calls", { skip, timeout: 300_000 }, (t) => {
+  const dir = selftestProject();
+  try {
+    // Headless the dummy renderer answers global_shader_parameter_get_list() quietly; a real one (Vulkan, or OpenGL
+    // under xvfb-run) prints "should never be used outside the editor" for it and for global_shader_parameter_get().
+    const [cmd, args] = wrapDisplay(godot, ["--path", dir, "--", "--selftest-shader-global"], false);
+    const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 240_000 });
+    const out = r.stdout + r.stderr;
+    if (!/SHADER GLOBAL DONE/.test(out) && /vulkan|opengl|display|x11|xcb|wayland|driver|DisplayServer/i.test(out)) {
+      t.diagnostic(`no window here: ${out.slice(-600)}`);
+      return;
+    }
+    assert.match(out, /SHADER GLOBAL DONE/, out.slice(-2000));
+    if (args.includes("--headless")) t.diagnostic("no display and no xvfb-run: ran headless, where editor-only calls print nothing");
+    assert.deepEqual(out.split("\n").filter((l) => l.startsWith("FAIL ")), []);
+    assert.match(out, /PASS shader_global: two shifts with a global shader uniform/);
+    assert.deepEqual(out.split("\n").filter((l) => /should never be used outside the editor|global_shader_parameter/.test(l)), []);
+    assert.deepEqual(clean(out).filter((l) => /SCRIPT ERROR/.test(l)), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A project with the kit, a GOOrigin beside the world (threshold 2 km) and a box at each of four stations 3 km and
+ * more apart, all past the threshold.
+ */
+function originProject() {
+  const dir = mkdtempSync(join(tmpdir(), "go-origin-bench-"));
+  cpSync(join(here, "..", "runtime", "addons"), join(dir, "addons"), { recursive: true });
+  writeFileSync(join(dir, "project.godot"), 'config_version=5\n\n[application]\n\nconfig/name="Origin bench test"\nrun/main_scene="res://main.tscn"\n');
+  const far = [[3000, 0, 0], [6000, 0, 0], [6000, 0, 3000], [9000, 0, 5000]];
+  const boxes = far.map(([x, y, z], i) => `[node name="Box${i}" type="MeshInstance3D" parent="World"]\ntransform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, ${x}, ${y}, ${z - 10})\nmesh = SubResource("BoxMesh_1")\n`);
+  writeFileSync(
+    join(dir, "main.tscn"),
+    `[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://addons/gameoptimizer/go_origin.gd" id="1"]
+
+[sub_resource type="BoxMesh" id="BoxMesh_1"]
+
+[node name="Main" type="Node3D"]
+
+[node name="Camera" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 5)
+
+[node name="World" type="Node3D" parent="."]
+
+${boxes.join("\n")}
+[node name="Origin" type="Node" parent="."]
+script = ExtResource("1")
+`,
+  );
+  const stations = far.map(([x, , z]) => ({ pos: [x, 2, z], look_at: [x, 0, z - 10] }));
+  writeFileSync(join(dir, "route.json"), JSON.stringify({ mode: "stations", stations }));
+  return { dir, stations, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("optimizer_bench with a GOOrigin: the probe's camera sees the route's views, with one shift per far station (headless)", { skip, timeout: 600_000 }, async () => {
+  const p = originProject();
+  try {
+    // Stations: the camera is where the route says in the world at every station, and the world shifted about
+    // once per station (writing route positions as they are, every station after the first was seen off by the
+    // shifts before it).
+    const r = await bench(p.dir, { godot, headless: true, route: "route.json", frames: 40, warmup: 5, label: "stations", timeoutMs: 300_000 });
+    assert.deepEqual(r.errors, []);
+    const rep = r.report;
+    assert.ok(rep.origin && /Origin$/.test(rep.origin.path), JSON.stringify(rep.origin));
+    assert.equal(rep.stations.length, p.stations.length);
+    for (const [i, s] of rep.stations.entries()) {
+      const want = p.stations[i].pos;
+      const off = Math.hypot(...s.camera_pos.map((v, k) => v - want[k]));
+      assert.ok(off < 0.05, `station ${i}: the camera was at ${s.camera_pos} in the world, the route says ${want}`);
+    }
+    assert.ok(rep.origin.shifts >= 1 && rep.origin.shifts <= p.stations.length, `${rep.origin.shifts} shifts for ${p.stations.length} far stations`);
+
+    // Fly: about one shift per 2 km of the 9.6 km route, not one per frame (the camera fought the origin and the
+    // world drifted by hundreds of kilometres).
+    const fly = await bench(p.dir, { godot, headless: true, route: "route.json", mode: "fly", frames: 120, warmup: 5, label: "fly", timeoutMs: 300_000 });
+    assert.deepEqual(fly.errors, []);
+    assert.ok(fly.report.origin.shifts >= 3 && fly.report.origin.shifts <= 15, `${fly.report.origin.shifts} shifts in a 120-frame flight`);
+  } finally {
+    p.cleanup();
   }
 });
 

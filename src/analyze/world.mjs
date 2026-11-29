@@ -1,6 +1,7 @@
 // Rules over the flattened world: draw calls, instancing, visibility ranges, shadows, lights, physics, streaming.
 import { aabbRadius, aabbCenter } from "../godot/variant.mjs";
 import { hasOrigin } from "../fix/origin.mjs";
+import { nonFiniteFinding } from "../world.mjs";
 
 const fmt = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? Math.round(n / 1e3) + "k" : String(Math.round(n)));
 
@@ -26,6 +27,22 @@ export const rangeable = (o) => o.kind === "mesh" && !!o.aabb && !o.modelPath &&
 export const paraboloidCandidate = (l) => l.kind === "light" && l.type === "OmniLight3D" && !!l.shadow && l.shadowMode === 1 && l.range <= PARABOLOID_MAX_RANGE;
 
 const sectionKey = (o) => `${o.scene}|${o.local}`;
+
+/** The runtime kit file whose presence keeps world/sdfgi-open-world quiet: GOQuality switches SDFGI per tier. */
+const QUALITY_KIT = "addons/gameoptimizer/go_quality.gd";
+export const SDFGI_OPEN_WORLD = { id: "world/sdfgi-open-world", title: "SDFGI is on" };
+
+/**
+ * The environment object of a flattened scene that world/sdfgi-open-world speaks about (SDFGI on, the world wider
+ * than 300 m), or null, whether or not the runtime kit is installed. The audit runs the world rules only for a scene
+ * with meshes, multimeshes or lights.
+ */
+export function sdfgiOpenWorld(flat, summary) {
+  if (!flat || !summary || summary.meshInstances + summary.multimeshes + summary.lights === 0) return null;
+  const extent = summary.extent ? Math.max(summary.extent[0], summary.extent[2]) : 0;
+  const env = flat.objects.find((o) => o.kind === "environment");
+  return env?.sdfgi && extent > 300 ? env : null;
+}
 
 /**
  * The node sections the ranges fix edits, by scene file and node path. One section can be many objects (a scene
@@ -62,7 +79,8 @@ export function worldPolicyOn(project) {
 export function instancingGroups(flat, { minCount = 12 } = {}) {
   const groups = new Map();
   for (const o of flat.objects) {
-    if (o.kind !== "mesh" || !o.meshKey || o.inInstance || o.script || o.skinned) continue;
+    // A node with a nan or inf transform has no cell to go to (world/non-finite-transform names it instead).
+    if (o.kind !== "mesh" || !o.meshKey || o.inInstance || o.script || o.skinned || o.nonFinite) continue;
     if (o.depth !== 0 || !o.section) continue;
     const key = `${o.meshKey}|${o.materialKey ?? ""}|${o.castShadow ? 1 : 0}`;
     if (!groups.has(key)) groups.set(key, []);
@@ -90,6 +108,10 @@ export function analyzeWorld(flat, summary, map, project) {
   const extent = summary.extent ? Math.max(summary.extent[0], summary.extent[2]) : 0;
   const cameras = flat.objects.filter((o) => o.kind === "camera");
   const far = cameras.length ? Math.max(...cameras.map((c) => c.far)) : 4000;
+
+  // Nodes with a nan or inf transform have no place in the world; the model leaves them out, this names them.
+  const broken = nonFiniteFinding(flat);
+  if (broken) out.push(broken);
 
   // ---- instancing ------------------------------------------------------------------------------------------
   const groups = instancingGroups(flat);
@@ -317,9 +339,9 @@ export function analyzeWorld(flat, summary, map, project) {
   if (far >= 4000 && extent > 1000 && !flat.objects.some((o) => o.kind === "environment" && (o.fog || o.volumetricFog))) {
     add({ id: "world/far-plane-without-fog", severity: "low", category: "culling", title: `Camera far plane at ${far} m and no fog`, detail: "Everything within the far plane is drawn. Distance fog lets you pull the far plane and the visibility ranges in without a visible edge.", fix: null, risk: "visual" });
   }
-  const env = flat.objects.find((o) => o.kind === "environment");
-  // With the runtime kit installed GOQuality switches SDFGI per tier, which is what this finding asks for.
-  if (env?.sdfgi && extent > 300 && !project?.exists?.("addons/gameoptimizer/go_quality.gd")) add({ id: "world/sdfgi-open-world", severity: "low", category: "gi", title: "SDFGI is on", detail: "SDFGI is the costliest effect of the Forward+ renderer (several ms on a mid-range GPU). Keep it for the high tiers: the quality tiers of GOQuality switch it per tier, with use_half_resolution on the middle ones.", fix: { fix: "install" }, risk: "none" });
+  // With the runtime kit installed GOQuality switches SDFGI per tier, which is what this finding asks for
+  // (runtime/kit-not-applied lists it when no tier is ever applied).
+  if (sdfgiOpenWorld(flat, summary) && !project?.exists?.(QUALITY_KIT)) add({ id: SDFGI_OPEN_WORLD.id, severity: "low", category: "gi", title: SDFGI_OPEN_WORLD.title, detail: "SDFGI is the costliest effect of the Forward+ renderer (several ms on a mid-range GPU). Keep it for the high tiers: the quality tiers of GOQuality switch it per tier, with use_half_resolution on the middle ones.", fix: { fix: "install" }, risk: "none" });
   const probes = flat.objects.filter((o) => o.kind === "probe" && o.updateAlways);
   if (probes.length) add({ id: "world/probes-update-always", severity: "medium", category: "gi", title: `${probes.length} reflection probes update every frame`, detail: "A probe in 'Always' mode renders the scene six more times. Use 'Once' unless the surroundings change.", evidence: probes.slice(0, 5).map((p) => ({ node: p.path })), fix: null, risk: "visual" });
   return out;

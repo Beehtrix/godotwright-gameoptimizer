@@ -4,6 +4,7 @@
 import { ResourceFile } from "../godot/tscn.mjs";
 import { refId, isCall } from "../godot/variant.mjs";
 import { eachNode } from "./physics.mjs";
+import { sdfgiOpenWorld } from "./world.mjs";
 
 const mb = (b) => Math.round(b / 1048576);
 
@@ -83,15 +84,13 @@ export function environmentsInUse(project, world) {
   return [...envs.values()];
 }
 
-/** Environment keys whose SDFGI world/sdfgi-open-world already reports (same test as src/analyze/world.mjs). */
+/** Environment keys whose SDFGI world/sdfgi-open-world already reports (the test of src/analyze/world.mjs). */
 function sdfgiReported(project, world, scenes) {
   const keys = new Set();
   const cache = new Map();
   for (const { flat, summary } of scenes ?? []) {
-    if (!flat || !summary || summary.meshInstances + summary.multimeshes + summary.lights === 0) continue;
-    const extent = summary.extent ? Math.max(summary.extent[0], summary.extent[2]) : 0;
-    const env = flat.objects.find((o) => o.kind === "environment");
-    if (!env?.sdfgi || extent <= 300) continue;
+    const env = sdfgiOpenWorld(flat, summary);
+    if (!env) continue;
     const sc = world.scene(env.scene);
     const section = sc?.nodes.byPath.get(env.local)?.section;
     const res = section && resolveResource(project, cache, sc, env.scene, section.get("environment"));

@@ -9,32 +9,59 @@ import { RESOURCES, RESOURCE_TEMPLATES, readResource, PROMPTS, getPrompt, comple
 const INSTRUCTIONS = `Performance optimizer for Godot 4 games. Loop: optimizer_audit (findings and a plan, no Godot needed) -> optimizer_bench label "baseline" -> one optimizer_fix at a time in the plan's order -> optimizer_bench with a new label -> optimizer_compare. Keep a fix when the verdict is an improvement with the picture unchanged; optimizer_undo it when it is a regression. optimizer_explain says why a finding costs performance. Every fix is journaled and reversible; dry_run shows what would change.`;
 
 // Protocol versions this server speaks, newest first. initialize answers with the client's version when it is one of
-// these, else with the newest (MCP lifecycle, version negotiation). 2025-03-26 is not one: it requires receiving
-// JSON-RPC batches, which 2025-06-18 removed and this server answers with one Invalid Request error.
-export const PROTOCOL_VERSIONS = ["2025-06-18", "2024-11-05"];
+// these, else with the newest (MCP 2025-06-18 lifecycle, version negotiation: "If the server supports the requested
+// protocol version, it MUST respond with the same version"). 2025-03-26 is one, so clients that ask for it (the
+// TypeScript SDK up to 1.12 accepts nothing newer) connect. That version says "MCP implementations ... MUST support
+// receiving JSON-RPC batches", so a connection that agreed on it gets batches answered; 2025-06-18 removed
+// batching, and on any other connection a batch gets one Invalid Request error.
+export const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const BATCH_VERSION = "2025-03-26";
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const errorReply = (id, code, message, data) => ({ jsonrpc: "2.0", id, error: { code, message, ...(data !== undefined ? { data } : {}) } });
+const usableId = (id) => typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
 
 /**
  * One incoming JSON-RPC message to its answer, or null when none is due. A notification (no id) is never answered
- * and runs nothing; a response from the client is not answered either. A batch array, a value that is not an object,
- * a request without a string method and an id that is not a string or a number get -32600 Invalid Request.
+ * and runs nothing; a response from the client is not answered either. A value that is not an object, a request
+ * without a string method and an id that is not a string or a number get -32600 Invalid Request. `session` holds
+ * the protocol version initialize agreed on (serve keeps one per connection): a batch array is answered as JSON-RPC
+ * 2.0 says (an array of the replies, nothing when every element was a notification) only on a 2025-03-26
+ * connection, and gets one -32600 error on any other.
  */
-export async function handle(msg) {
-  if (!isObject(msg)) {
-    return errorReply(null, -32600, Array.isArray(msg) ? "Invalid Request: JSON-RPC batches are not supported (MCP 2025-06-18 removed them); send one message per line." : "Invalid Request: a message must be a JSON object.");
+export async function handle(msg, session = {}) {
+  if (Array.isArray(msg)) return batch(msg, session);
+  return one(msg, session);
+}
+
+async function batch(list, session) {
+  if (session.protocolVersion !== BATCH_VERSION) return errorReply(null, -32600, "Invalid Request: JSON-RPC batches are not supported (MCP 2025-06-18 removed them; only a connection that agreed on 2025-03-26 may send them); send one message per line.");
+  if (!list.length) return errorReply(null, -32600, "Invalid Request: an empty batch.");
+  const out = [];
+  // One after the other, in order: fixes write into the project, and a reply never depends on timing.
+  for (const m of list) {
+    let r;
+    if (Array.isArray(m)) r = errorReply(null, -32600, "Invalid Request: a batch cannot hold another batch.");
+    // 2025-03-26 lifecycle: "The initialize request MUST NOT be part of a JSON-RPC batch".
+    else if (isObject(m) && m.method === "initialize" && Object.hasOwn(m, "id")) r = errorReply(usableId(m.id) ? m.id : null, -32600, "Invalid Request: initialize must not be part of a JSON-RPC batch.");
+    else r = await one(m, session);
+    if (r) out.push(r);
   }
+  return out.length ? out : null;
+}
+
+async function one(msg, session) {
+  if (!isObject(msg)) return errorReply(null, -32600, "Invalid Request: a message must be a JSON object.");
   const hasId = Object.hasOwn(msg, "id");
   const { id, method } = msg;
-  const goodId = typeof id === "string" || (typeof id === "number" && Number.isFinite(id));
+  const goodId = usableId(id);
   if (method === undefined && hasId && (Object.hasOwn(msg, "result") || Object.hasOwn(msg, "error"))) return null; // a response: this server sends no requests
   if (typeof method !== "string") return errorReply(goodId ? id : null, -32600, "Invalid Request: no method.");
   if (!hasId) return null; // a notification: notifications/initialized and notifications/cancelled need nothing here
   if (!goodId) return errorReply(null, -32600, `Invalid Request: the id must be a string or a number, got ${JSON.stringify(id)}.`);
   const fail = (code, message, data) => errorReply(id, code, message, data);
   try {
-    return await route(msg, fail);
+    return await route(msg, fail, session);
   } catch (e) {
     // Resources, prompts and completions throw InvalidParams for a bad request; anything else is our bug. Either
     // way the client gets an answer, and the server keeps running.
@@ -42,12 +69,14 @@ export async function handle(msg) {
   }
 }
 
-async function route({ id, method, params }, fail) {
+async function route({ id, method, params }, fail, session) {
   const reply = (result) => ({ jsonrpc: "2.0", id, result });
   switch (method) {
     case "initialize": {
       const asked = params?.protocolVersion;
-      return reply({ protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0], capabilities: { tools: { listChanged: false }, resources: { listChanged: false, subscribe: false }, prompts: { listChanged: false }, completions: {} }, serverInfo: { name: "godotwright-gameoptimizer", title: "Godotwright Game Optimizer", version: VERSION }, instructions: INSTRUCTIONS });
+      const version = PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0];
+      session.protocolVersion = version;
+      return reply({ protocolVersion: version, capabilities: { tools: { listChanged: false }, resources: { listChanged: false, subscribe: false }, prompts: { listChanged: false }, completions: {} }, serverInfo: { name: "godotwright-gameoptimizer", title: "Godotwright Game Optimizer", version: VERSION }, instructions: INSTRUCTIONS });
     }
     case "ping":
       return reply({});
@@ -93,9 +122,22 @@ async function route({ id, method, params }, fail) {
   }
 }
 
+/** A reply as one line. A batch reply is encoded element by element, so one result JSON cannot hold fails alone. */
+function encode(res) {
+  if (!Array.isArray(res)) return JSON.stringify(res);
+  return `[${res.map((r) => {
+    try {
+      return JSON.stringify(r);
+    } catch (e) {
+      return JSON.stringify(errorReply(r.id ?? null, -32603, `Internal error: ${e?.message ?? e}`));
+    }
+  }).join(",")}]`;
+}
+
 export function serve(input = process.stdin, output = process.stdout) {
   return new Promise((done) => {
     const rl = createInterface({ input, crlfDelay: Infinity });
+    const session = {}; // one connection: the protocol version initialize agreed on
     let pending = 0;
     let closed = false;
     const finish = () => closed && pending === 0 && done();
@@ -110,8 +152,8 @@ export function serve(input = process.stdin, output = process.stdout) {
       }
       pending++;
       try {
-        const res = await handle(msg);
-        if (res) output.write(JSON.stringify(res) + "\n");
+        const res = await handle(msg, session);
+        if (res) output.write(encode(res) + "\n");
       } catch (e) {
         // A reply that cannot be written (a result JSON cannot hold): the request still gets an answer, and no
         // throw leaves this listener, so one bad message never ends the server.

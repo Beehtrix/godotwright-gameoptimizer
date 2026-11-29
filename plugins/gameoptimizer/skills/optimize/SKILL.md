@@ -71,8 +71,10 @@ world is built by scripts. Then:
   `lod_bias` key of the quality tiers over raising it in the scene.
 - `cell_size`: the default follows the size of the world. Smaller cells cull better and load in smaller steps, but
   mean more draw calls and more files. 64 m for dense towns, 128 to 256 m for forests and terrain.
-- `load_radius` (partition): at least 2 cells. Things that must exist far away (gameplay, not looks) should stay
-  out of the containers, or be reached through `GOStreamer.load_all_blocking()`.
+- `load_radius` (partition): at least 2 cells. Things that must exist far away (gameplay, not looks) stay out of
+  the containers: put them under another parent before the fix (it also leaves alone nodes that a connection, a
+  NodePath or a unique name refers to). `GOStreamer.load_all_blocking()` is for baking and tests: while the streamer
+  runs it unloads the chunks out of range again on the next frame (call `stop()` first to keep them).
 - `instancing` is optional: Forward+ already batches identical meshes. Apply it when node count or load time is
   the problem (tens of thousands of identical props), and keep it only if `optimizer_compare` agrees.
 - `instancing` and `partition` are structural: never without a baseline, and commit to git before each.

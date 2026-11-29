@@ -18,6 +18,8 @@ what was loading) and the p99 frame time, never the mean.
   hotspots, the same distance every frame, which is where streaming and first-sight hitches show. Keep `mode: "fly"`
   and the default `fixed_fps` for every later run, or the runs are not comparable.
 - Read `pipeline_compiles` and each hitch's compile count: a hitch with compiles is shader or pipeline stutter.
+  Godot counts them from 4.4 on: on Godot 4.3 the count is always 0, which does not rule shader stutter out (look
+  at what the hitch was loading, and whether it happens only the first time something is seen).
 - Without Godot there is no hitch to measure: say so, and work from the audit alone.
 
 ## 2. Find the cause

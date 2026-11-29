@@ -1,9 +1,12 @@
 extends Node3D
 # Exercises every script of the addon when started with `-- --selftest`; `-- --selftest-origin` runs only the
-# floating-origin checks (CI runs those once more with Jolt Physics).
+# floating-origin checks (CI runs those once more with Jolt Physics); `-- --selftest-shader-global` only shifts with a
+# shader global (CI runs it with a display when it can, where the renderer reports editor-only calls).
 
 # The census tool is a SceneTree script; its helpers are static, so they can be checked here.
 const Census := preload("res://tools/go_census.gd")
+# A global shader uniform the self-test adds the way the engine does for Project Settings > Shader Globals.
+const SHADER_GLOBAL := &"go_selftest_offset"
 
 var _loaded := 0
 var _unloaded := 0
@@ -18,6 +21,8 @@ func _ready() -> void:
 		_selftest.call_deferred()
 	elif "--selftest-origin" in args:
 		_selftest_origin.call_deferred()
+	elif "--selftest-shader-global" in args:
+		_selftest_shader_global.call_deferred()
 
 
 func _check(ok: bool, what: String) -> void:
@@ -186,6 +191,18 @@ func _selftest() -> void:
 	var made_format := Census.texture_format(made, false)
 	_check(Census.texture_format(made) == Image.FORMAT_RGBA8 and (made_format == -1 or made_format == Image.FORMAT_RGBA8),
 			"census: an ImageTexture's format, or unknown (%d) without get_format" % made_format)
+	# Godot 4.7's Texture2D.get_format() says Image.FORMAT_MAX for every class that does not answer it: no format.
+	var atlas := AtlasTexture.new()
+	atlas.atlas = vram
+	atlas.region = Rect2(0, 0, 4, 4)
+	var atlas_format := Census.texture_format(atlas)
+	_check(atlas_format == vram_format and Census.texture_format(atlas, false) == vram_file and Census.is_compressed_format(atlas_format),
+			"census: an AtlasTexture is in the format of its compressed atlas (%d)" % atlas_format)
+	var generated := [Census.texture_format(NoiseTexture2D.new()), Census.texture_format(GradientTexture2D.new())]
+	var told := true
+	for format: int in generated:
+		told = told and (format == -1 or (format >= 0 and format < Image.FORMAT_MAX))
+	_check(told, "census: a generated texture has a real format or none, never Image.FORMAT_MAX (%s)" % [generated])
 	if ClassDB.class_has_integer_constant(&"Image", &"FORMAT_R16"):
 		_check(not Census.is_compressed_format(ClassDB.class_get_integer_constant(&"Image", &"FORMAT_R16")), "census: 16-bit formats are not compressed")
 	var mirrored := MeshInstance3D.new()
@@ -439,6 +456,34 @@ func _selftest_origin() -> void:
 	get_tree().quit()
 
 
+## A global shader uniform as the engine makes one from Project Settings > Shader Globals at start.
+func _add_shader_global() -> void:
+	ProjectSettings.set_setting("shader_globals/" + str(SHADER_GLOBAL), {"type": "vec3", "value": Vector3.ZERO})
+	RenderingServer.global_shader_parameter_add(SHADER_GLOBAL, RenderingServer.GLOBAL_VAR_TYPE_VEC3, Vector3.ZERO)
+
+
+## Shifts with shader_global set. With a display the renderer prints an error for an editor-only call
+## (RenderingServer.global_shader_parameter_get_list() and _get()); headless the dummy renderer says nothing.
+func _selftest_shader_global() -> void:
+	_add_shader_global()
+	var origin := GOOrigin.new()
+	origin.enabled = false
+	origin.shader_global = SHADER_GLOBAL
+	add_child(origin)
+	await get_tree().physics_frame
+	origin.shift(Vector3(64, 0, 0))
+	origin.shift(Vector3(0, 0, -64))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_check(origin._has_shader_global() and int(origin.get_stats()["shifts"]) == 2 and origin.get_origin_offset().is_equal_approx(Vector3(64, 0, -64)),
+			"shader_global: two shifts with a global shader uniform (%s)" % origin.get_origin_offset())
+	print("display: ", DisplayServer.get_name(), ", adapter: ", RenderingServer.get_video_adapter_name())
+	origin.queue_free()
+	await get_tree().process_frame
+	print("SHADER GLOBAL DONE")
+	get_tree().quit()
+
+
 ## The cells of a one-row source whose box is within `radius` of `center` on the ground plane.
 func _cells_within(center: Vector3, size: float, radius: float) -> Array[Vector3i]:
 	var out: Array[Vector3i] = []
@@ -591,6 +636,31 @@ func _origin_checks() -> void:
 		return root
 	gen.register_source(&"ground", 16.0, ground, Callable(), {"load_radius": 40.0, "unload_radius": 56.0})
 
+	# shader_global is set on a shift when the project has that global shader uniform, and only then; never through
+	# RenderingServer.global_shader_parameter_get_list(), which outside the editor only prints an error.
+	_add_shader_global()
+	origin.shader_global = &"go_selftest_missing"
+	var missing_global: bool = origin._has_shader_global()
+	origin.shader_global = SHADER_GLOBAL
+	_check(origin._has_shader_global() and not missing_global, "origin: shader_global is set when the project has that global shader uniform, and only then")
+
+	# A streamer in go_origin_skip, and one below a skipped Node3D, are not told: they and their cells stay put.
+	var skipped_cells := GOStreamer.new()
+	skipped_cells.name = "SkippedCells"
+	skipped_cells.add_to_group(&"go_origin_skip")
+	add_child(skipped_cells)
+	var fixed := Node3D.new()
+	fixed.name = "Fixed"
+	fixed.add_to_group(&"go_origin_skip")
+	add_child(fixed)
+	var fixed_cells := GOStreamer.new()
+	fixed_cells.name = "FixedCells"
+	fixed.add_child(fixed_cells)
+	var skipped: Array[GOStreamer] = [skipped_cells, fixed_cells]
+	for streamer: GOStreamer in skipped:
+		streamer.register_source(&"ground", 16.0, ground, Callable(), {"load_radius": 20.0, "unload_radius": 30.0})
+		streamer.set_focus_position(Vector3(8, 0, 8))
+
 	var slab := BoxShape3D.new()
 	slab.size = Vector3(6, 0.5, 6)
 	var platform := _body(AnimatableBody3D.new(), slab, self, Vector3(112, 30, 112))
@@ -624,6 +694,8 @@ func _origin_checks() -> void:
 	cam.position = Vector3(112, 6, 112)
 	await _settle(world)
 	await _settle(gen)
+	for streamer: GOStreamer in skipped:
+		await _settle(streamer)
 	for index: int in 90:
 		await get_tree().physics_frame
 	var world_stats := world.get_stats()
@@ -637,6 +709,10 @@ func _origin_checks() -> void:
 	var cell_at := cell_node.global_position if cell_node != null else Vector3.ZERO
 	var crate_on := crate.global_position - platform.global_position
 	var crate_slept := bool(PhysicsServer3D.body_get_state(crate.get_rid(), PhysicsServer3D.BODY_STATE_SLEEPING))
+	var skipped_at: Array[Vector3] = []
+	for streamer: GOStreamer in skipped:
+		var kept_cell := streamer.get_cell_node(&"ground", Vector3i(0, 0, 0)) as Node3D
+		skipped_at.append(kept_cell.global_position if kept_cell != null else Vector3(INF, INF, INF))
 
 	await get_tree().physics_frame
 	var bullet_at := bullet.global_position
@@ -650,6 +726,16 @@ func _origin_checks() -> void:
 			"origin: the streamer is told, and its chunks move back with the world")
 	_check(cell_node != null and cell_node.global_position.distance_to(cell_at - offset) < 0.01, "origin: generated cells move back with the world")
 	_check(bullet.global_position.distance_to(bullet_at - offset) < 0.01, "origin: a top_level body that does not follow its parent is moved too")
+	var stayed := 0
+	var roots_now := origin.get_roots()
+	for index: int in skipped.size():
+		var streamer := skipped[index]
+		var kept_cell := streamer.get_cell_node(&"ground", Vector3i(0, 0, 0)) as Node3D
+		if kept_cell != null and kept_cell.global_position.distance_to(skipped_at[index]) < 0.001 and streamer.get_origin_offset() == Vector3.ZERO \
+				and not roots_now.has(streamer):
+			stayed += 1
+	_check(stayed == skipped.size() and fixed.global_position == Vector3.ZERO,
+			"origin: a GOStreamer in go_origin_skip, or below a skipped node, is not told and its cells stay where they are (%d of %d)" % [stayed, skipped.size()])
 	var last: Dictionary = origin.get_stats()["last"]
 	_check(int(last["particles"]) == 1 and int(last["kinematic"]) >= 1 and int(last["bodies"]) >= 3,
 			"origin: the shift handled the bodies and restarted the world-space particles (%s)" % last)
@@ -734,8 +820,66 @@ func _origin_checks() -> void:
 	_check(back != null and back.global_position.distance_to(-world.get_origin_offset()) < 0.01 and world.get_origin_offset().is_equal_approx(origin.get_origin_offset())
 			and origin.world_position(cam.global_position).distance_to(Vector3(112, 6, 112)) < 0.01,
 			"origin: back where it started, the streamer loads its chunks where they belong")
+
+	await _probe_origin_checks(origin)
+	cam.make_current()
+	await get_tree().physics_frame
+	await get_tree().physics_frame
 	origin.queue_free()
 	gen.queue_free()
-	for node: Node in [platform, crate, ball, bullet, smoke]:
+	for node: Node in [platform, crate, ball, bullet, smoke, skipped_cells, fixed]:
 		node.queue_free()
 	await get_tree().process_frame
+
+
+## GOProbe's camera in a world with a GOOrigin: route positions are world positions, so the probe writes them minus
+## the shifts. A far station costs one shift and is seen where the route has it; a flight shifts about once per
+## threshold, not every frame (a camera written to route positions as they are fought the origin: a shift a frame,
+## and the world drifted away from the route).
+func _probe_origin_checks(origin: GOOrigin) -> void:
+	var probe_camera := Camera3D.new()
+	probe_camera.name = "SelftestProbeCamera"
+	get_tree().root.add_child(probe_camera)
+	probe_camera.make_current()
+	GOProbe._camera = probe_camera
+	GOProbe._find_origin()
+	var found: bool = GOProbe._origin == origin
+	var route: Array[Dictionary] = []
+	for at: Vector3 in [Vector3(400, 6, 112), Vector3(400, 6, 700), Vector3(-300, 40, 700)]:
+		route.append({"pos": at, "has_look": true, "look": at + Vector3(0, 0, -10)})
+	GOProbe._stations = route
+	var before := int(origin.get_stats()["shifts"])
+	var placed := 0
+	for index: int in route.size():
+		GOProbe._place_at_station(index)
+		for frame: int in 3:
+			await get_tree().physics_frame
+		var want: Vector3 = route[index]["pos"]
+		if origin.world_position(probe_camera.global_position).distance_to(want) < 0.01 and GOProbe._world(probe_camera.global_position).distance_to(want) < 0.01:
+			placed += 1
+	var station_shifts := int(origin.get_stats()["shifts"]) - before
+	_check(found and placed == route.size() and station_shifts >= 1 and station_shifts <= route.size(),
+			"origin: the probe's camera sees every station where the route has it, one shift per far station (%d of %d, %d shifts)" % [placed, route.size(), station_shifts])
+
+	# Fly mode: 2 km at 20 m a frame, each position written before the physics frame that checks it, as the probe does.
+	var start := Vector3(-300, 40, 700)
+	var path: Array[Dictionary] = [{"pos": start, "has_look": false, "look": Vector3.ZERO},
+			{"pos": start + Vector3(2000, 0, 0), "has_look": false, "look": Vector3.ZERO}]
+	GOProbe._stations = path
+	GOProbe._path_lengths = PackedFloat32Array([0.0, 2000.0])
+	GOProbe._path_total = 2000.0
+	before = int(origin.get_stats()["shifts"])
+	for index: int in 101:
+		GOProbe._place_on_path(float(index) / 100.0)
+		await get_tree().physics_frame
+	await get_tree().physics_frame
+	var flight_shifts := int(origin.get_stats()["shifts"]) - before
+	var landed := origin.world_position(probe_camera.global_position)
+	_check(flight_shifts >= 10 and flight_shifts <= 50 and landed.distance_to(start + Vector3(2000, 0, 0)) < 0.05,
+			"origin: the probe's flight shifts about once per threshold, not every frame (%d shifts in 101 frames), and ends where the route does (%s)" % [flight_shifts, landed])
+	GOProbe._camera = null
+	GOProbe._origin = null
+	GOProbe._stations.clear()
+	GOProbe._path_lengths = PackedFloat32Array()
+	GOProbe._path_total = 0.0
+	probe_camera.queue_free()

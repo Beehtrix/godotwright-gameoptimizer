@@ -1,4 +1,5 @@
 // optimizer_unused: files that nothing in the project refers to, grouped by folder. Read-only: it never deletes.
+import { posix } from "node:path";
 import { Project } from "../project.mjs";
 import { buildDeps, findUnused } from "../deps.mjs";
 
@@ -24,7 +25,9 @@ function deadFolders(graph, unused, reached) {
 export function unusedReport(project, { folder, limit = 100, excludeFilter = false } = {}) {
   const graph = buildDeps(project);
   const u = findUnused(project, graph);
-  const prefix = folder ? project.rel(folder).replace(/\/?$/, "/").replace(/^\.\/$/, "") : "";
+  // The folder as a project-relative prefix; "res://", "./", "." and the project root itself are the whole project.
+  const rel = folder ? posix.normalize(project.rel(folder)).replace(/\/+$/, "") : "";
+  const prefix = rel && rel !== "." ? `${rel}/` : "";
   const list = u.unused.filter((x) => x.file.startsWith(prefix));
   const dead = deadFolders(graph, u.unused, u.reached);
   const deadOf = (f) => dead.find((d) => f.startsWith(d));
@@ -63,6 +66,7 @@ export function unusedReport(project, { folder, limit = 100, excludeFilter = fal
   const result = {
     project: project.root,
     checked: u.checked,
+    ...(prefix ? { folder: prefix } : {}),
     unused: { files: list.length, mb: mb(bytes), shipped_files: shipped.length, shipped_mb: mb(shipped.reduce((a, x) => a + x.bytes, 0)) },
     folders,
     dynamic_prefixes: u.honoured.map((d) => ({ prefix: d.prefix, from: d.from, ...(d.line ? { line: d.line } : {}), ...(d.via ? { via: d.via } : {}) })),
@@ -84,7 +88,7 @@ export function unusedReport(project, { folder, limit = 100, excludeFilter = fal
 }
 
 function text(r) {
-  const L = [r.unused.files ? `${r.unused.files} unused file${r.unused.files === 1 ? "" : "s"}, ${r.unused.mb} MB (of ${r.checked} checked; nothing refers to them)` : `Nothing unused: every one of the ${r.checked} files an export packs is referred to.`];
+  const L = [r.unused.files ? `${r.unused.files} unused file${r.unused.files === 1 ? "" : "s"}, ${r.unused.mb} MB (of ${r.checked} checked; nothing refers to them)` : r.folder ? `Nothing unused under ${r.folder} (of the ${r.checked} files an export packs).` : `Nothing unused: every one of the ${r.checked} files an export packs is referred to.`];
   if (r.unused.shipped_files !== r.unused.files) L.push(`  ${r.unused.shipped_files} of them (${r.unused.shipped_mb} MB) ship in an export; the rest the presets already leave out`);
   for (const g of r.folders) {
     L.push(`  ${g.folder}  ${g.files} file${g.files === 1 ? "" : "s"}, ${g.mb} MB${g.whole_folder ? "  (whole folder)" : ""}`);

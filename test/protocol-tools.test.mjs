@@ -116,8 +116,8 @@ test("a batch array, a request without a method and a bad id get -32600; a respo
 test("initialize: a version the server speaks is echoed, any other value gets the newest", async () => {
   assert.equal(PROTOCOL_VERSIONS[0], "2025-06-18");
   for (const v of PROTOCOL_VERSIONS) assert.equal((await rpc("initialize", { protocolVersion: v, capabilities: {} })).result.protocolVersion, v);
-  // 2025-03-26 requires JSON-RPC batches, which this server refuses: not a version it may agree to.
-  for (const v of ["1999-01-01", "2025-03-26", 42, null, undefined, { v: 1 }]) {
+  // 2025-03-26 is spoken too (batches are answered on such a connection: test/rfix-surface.test.mjs).
+  for (const v of ["1999-01-01", 42, null, undefined, { v: 1 }]) {
     assert.equal((await rpc("initialize", { protocolVersion: v })).result.protocolVersion, "2025-06-18", JSON.stringify(v));
   }
   assert.equal((await rpc("initialize")).result.protocolVersion, "2025-06-18", "no params");
@@ -406,8 +406,8 @@ test("undo: force is an input, passed on to the journal", async () => {
     assert.equal(toolByName.get("optimizer_undo").inputSchema.properties.force?.type, "boolean");
     const fx = call("optimizer_fix", { project: d.dir, fix: "settings" });
     writeFileSync(join(d.dir, "project.godot"), read(d.dir, "project.godot") + "\n; edited by hand\n");
-    const refused = call("optimizer_undo", { project: d.dir });
-    assert.equal(refused.undone, null);
+    // The edit makes undo refuse: a failed call with the reason, the entry stays.
+    assert.throws(() => call("optimizer_undo", { project: d.dir }), /changed after it: project\.godot\..*pass force: true/s);
     assert.match(text(await tool("optimizer_undo", { project: d.dir, force: "yes" })), /^--force must be true or false/);
     const forced = await cli(["undo", d.dir, "--force", "--json"]);
     assert.equal(forced.code, 0, forced.err);

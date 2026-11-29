@@ -48,10 +48,24 @@ function normalize(p) {
   return out.join("/");
 }
 
+/** Where each line of a text starts, for the last text asked about (files are read one after the other). */
+let lineStarts = { text: null, starts: [0] };
+/** The 1-based line of `index` in `text`: a binary search over the line starts, so a file with many paths stays linear. */
 const lineAt = (text, index) => {
-  let n = 1;
-  for (let i = text.indexOf("\n"); i >= 0 && i < index; i = text.indexOf("\n", i + 1)) n++;
-  return n;
+  if (lineStarts.text !== text) {
+    const starts = [0];
+    for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
+    lineStarts = { text, starts };
+  }
+  const s = lineStarts.starts;
+  let lo = 0;
+  let hi = s.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (s[mid] <= index) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo + 1;
 };
 
 /** String literals of a GDScript or C# file, without the ones in comments: {value, start, end}. */
@@ -332,7 +346,26 @@ export function buildDeps(project) {
 
   /** Quoted strings of a scene or resource file outside its [ext_resource] lines: paths and bare file names. */
   function stringsIn(f, text) {
-    const extLine = (i) => text.startsWith("[ext_resource", text.lastIndexOf("\n", i) + 1);
+    // The [ext_resource lines, found once: where each starts and ends, in order. One line of a resource can hold thousands
+    // of paths (a PackedStringArray), so looking back for the line start at every string would be quadratic.
+    const ext = [];
+    const line = (start) => {
+      const e = text.indexOf("\n", start);
+      ext.push([start, e < 0 ? text.length : e]);
+    };
+    if (text.startsWith("[ext_resource")) line(0);
+    for (let i = text.indexOf("\n[ext_resource"); i >= 0; i = text.indexOf("\n[ext_resource", i + 1)) line(i + 1);
+    const extLine = (i) => {
+      let lo = 0;
+      let hi = ext.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (i < ext[mid][0]) hi = mid - 1;
+        else if (i > ext[mid][1]) lo = mid + 1;
+        else return true;
+      }
+      return false;
+    };
     for (const m of text.matchAll(/"((?:res|uid):\/\/[^"\n]*)"/g)) if (!extLine(m.index)) pathString(f, m[1], "string", { text, index: m.index });
     for (const m of text.matchAll(/"([^"\n]{1,200}\.[A-Za-z0-9]{2,11})"/g)) if (!extLine(m.index)) byFileName(f, m[1]);
   }
@@ -351,8 +384,9 @@ export function buildDeps(project) {
       const kind = /\bpreload\s*\(\s*$/.test(before) ? "preload" : !cs && /\bextends\s+$/.test(before) ? "extends" : LOAD_CALL.test(before) ? "load" : "string";
       if (pathString(f, s.value, kind, { text, index: s.start, after })) continue;
       if (kind !== "string") {
-        // preload("enemy.tscn") and extends "base.gd" are relative to the script.
-        const to = resolve(f, s.value) ?? (kind === "load" ? resolve("", s.value) : null);
+        // preload("enemy.tscn") and extends "base.gd" are relative to the script (the GDScript analyzer resolves
+        // them); load() and change_scene_to_file() go to ResourceLoader, which reads a relative path from res://.
+        const to = kind === "load" ? resolve("", s.value) : resolve(f, s.value);
         if (to) {
           edge(f, to, kind);
           continue;
@@ -463,12 +497,15 @@ export function buildDeps(project) {
 
   // GDScript classes are used by name: a script that names a class depends on the script that declares it.
   if (classes.size) {
-    const names = [...classes.keys()].sort((a, b) => b.length - a.length);
-    const re = new RegExp(`\\b(${names.join("|")})\\b`, "g");
+    // A class name is a whole word: every word of the script looked up once (an alternation of all the names would
+    // try each name at every word).
     for (const f of nodes) {
       if (extOf(f) !== "gd") continue;
       const text = project.text(f) ?? "";
-      for (const m of text.matchAll(re)) edge(f, classes.get(m[1]), "class_name");
+      for (const m of text.matchAll(/\w+/g)) {
+        const to = classes.get(m[0]);
+        if (to) edge(f, to, "class_name");
+      }
     }
   }
 

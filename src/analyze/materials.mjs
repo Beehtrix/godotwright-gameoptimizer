@@ -18,7 +18,7 @@ const DOUBLE_SIDED_MIN = 20; // instances of closed meshes drawn double-sided
 
 /**
  * Property lookup for the objects of a flattened scene, with the overrides that the scenes instancing them write
- * (the outermost scene wins, as in Godot). props(i) returns get(key) → {value, file} or undefined: `file` is the
+ * and those of every scene in an inheritance chain (the outermost scene wins, as in Godot). props(i) returns get(key) → {value, file} or undefined: `file` is the
  * scene that wrote the value, because its ExtResource and SubResource ids belong to that file.
  */
 export function objectProps(world, flat) {
@@ -32,6 +32,25 @@ export function objectProps(world, flat) {
     if (o.kind === "instance" && o.span && o.span[1] > o.span[0]) open.push(i);
   }
   const nodeAt = (scene, path) => world.scene(scene)?.nodes.byPath.get(path) ?? null;
+  // An inherited scene and the scenes it inherits from share node paths. From file `from` down its chain of base
+  // scenes, up to `until` (the file whose sections are already a layer) or a scene that inherits nothing: what each
+  // file writes on the node at `path`, the deepest base first, so the file nearer the top wins (as in Godot).
+  const inherited = (out, from, until, path) => {
+    const chain = [];
+    const seen = new Set();
+    // Only text scenes have sections; a model (.glb) at the base of the chain is read by the world model instead.
+    for (let f = from; f && f !== until && !seen.has(f) && /\.tscn$/i.test(f); ) {
+      seen.add(f);
+      const root = world.scene(f)?.nodes.root;
+      if (!root?.instance) break;
+      chain.push(f);
+      f = root.instance;
+    }
+    for (let k = chain.length - 1; k >= 0; k--) {
+      const node = nodeAt(chain[k], path);
+      if (node && (node.isOverride || node.parent === null)) out.push({ section: node.section, file: chain[k] });
+    }
+  };
   // Layers of sections for object i, innermost first.
   const layers = (i) => {
     const o = objs[i];
@@ -43,15 +62,14 @@ export function objectProps(world, flat) {
       const inst = objs[p];
       const inner = o.path === inst.path ? "." : o.path.startsWith(inst.path + "/") ? o.path.slice(inst.path.length + 1) : null;
       if (inner === null) break;
+      // The instanced scene may itself inherit: its own overrides sit between the base and the instancing scene.
+      inherited(out, inst.target, last, inner);
       const node = nodeAt(inst.scene, inner === "." ? inst.local : `${inst.local}/${inner}`);
       if (node && (inner === "." || node.isOverride)) out.push({ section: node.section, file: inst.scene });
       last = inst.scene;
     }
-    // An inherited scene: the top file overrides the base scene's nodes at the same paths.
-    if (last !== flat.scene) {
-      const node = nodeAt(flat.scene, o.path || ".");
-      if (node && (node.isOverride || node.parent === null)) out.push({ section: node.section, file: flat.scene });
-    }
+    // An inherited top scene: it and every scene between it and the base override the base's nodes at the same paths.
+    inherited(out, flat.scene, last, o.path || ".");
     return out;
   };
   return (i) => {

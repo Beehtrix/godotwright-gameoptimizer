@@ -77,8 +77,9 @@ test("dry run writes nothing; undo restores every byte", () => {
     assert.notDeepEqual(snapshot(d.dir), before);
     const list = call("optimizer_undo", { project: d.dir, list: true }).journal;
     assert.equal(list.length, 7);
-    // Undoing an early entry while later ones changed the same files is refused.
-    assert.equal(call("optimizer_undo", { project: d.dir, id: list.find((e) => e.fix === "ranges").id }).undone, null);
+    // Undoing an early entry while later ones changed the same files is refused: a failed call, nothing undone.
+    assert.throws(() => call("optimizer_undo", { project: d.dir, id: list.find((e) => e.fix === "ranges").id }), /changed the same files after entry .* Undo those first\./);
+    assert.equal(call("optimizer_undo", { project: d.dir, list: true }).journal.length, 7);
     for (let i = 0; i < 7; i++) assert.ok(call("optimizer_undo", { project: d.dir }).undone);
     assert.deepEqual(snapshot(d.dir), before);
     assert.equal(call("optimizer_undo", { project: d.dir }).undone, null);

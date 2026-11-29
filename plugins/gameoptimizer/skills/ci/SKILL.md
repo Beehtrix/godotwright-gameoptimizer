@@ -89,7 +89,8 @@ jobs:
 ```
 
 Drop `--new-only` when there is no saved baseline: the check refuses to run without one. `--sarif`
-(`optimizer_check {project, sarif: "gameoptimizer.sarif"}` over MCP) writes the audit findings as SARIF 2.1.0, with
+(`optimizer_check {project, sarif: "gameoptimizer.sarif"}` over MCP, where a relative path starts at the folder
+the server runs in, not at the project) writes the audit findings as SARIF 2.1.0, with
 the file and line where a finding has them, and with a baseline each result is marked new or unchanged, so the
 findings show as annotations on the pull request. Code scanning is free on public repositories; private ones need
 GitHub Advanced Security. Without it, drop the upload step: the check still fails the job. When the Godot project is

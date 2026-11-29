@@ -163,7 +163,8 @@ back by the focus position, rounded to whole `cell_size` on each axis (half a ce
 
 - What moves: the parent's Node3D children, also the Node3D children of plain `Node` containers among them
   (`auto_roots`), nodes in the group `go_origin`, and nodes given to `register_root(node)`. A node in the group
-  `go_origin_skip` stays where it is. A node that moves with one of those (below it) is not moved twice.
+  `go_origin_skip` stays where it is, with everything below it (a GOStreamer there is not told either). A node that
+  moves with one of those (below it) is not moved twice.
 - GOStreamer nodes (the group `go_origin_shift`: any node there with a `shift_origin(offset)` method) are told
   instead of moved. Their chunks and cells move back with the world, the manifest and the cells keep their
   coordinates (`GOStreamer.get_origin_offset()`), and nothing loads or unloads because of a shift. A streamer below a
@@ -184,7 +185,8 @@ back by the focus position, rounded to whole `cell_size` on each axis (half a ce
   regions move with their nodes; the map takes them on its next update.
 - `reset_physics_interpolation()` is called on everything that moved (physics interpolation, Godot 4.4+ in 3D).
 - `shader_global`: the name of a global shader uniform (vec3, Project Settings > Shader Globals) that GOOrigin keeps at
-  the sum of the shifts, so world-space shaders (triplanar textures, noise, water) can add it back.
+  the sum of the shifts, so world-space shaders (triplanar textures, noise, water) can add it back. A name that is not
+  in Project Settings > Shader Globals is not set, with one warning.
 
 ```gdscript
 origin.get_origin_offset()         # the sum of the shifts (global space)
@@ -262,7 +264,9 @@ godot --path <project> -- --go-probe=/abs/out.json --go-frames=600 --go-warmup=6
 Route: `{"mode":"fly"|"stations","speed":30,"stations":[{"pos":[x,y,z],"look_at":[x,y,z]}]}`. `fly` moves a camera
 of its own along the stations, the same distance every frame (so two runs see the same frames; `speed` is not
 used); `stations` goes from one to the next, waits for streamers, measures, and saves `station_000.png` ... to
-`--go-shots`. Without a route the scene is measured as it is. Vsync, the fps cap and low-processor mode are off while
+`--go-shots`. Without a route the scene is measured as it is. Route positions are world positions: with a GOOrigin
+in the scene the camera goes to them through its shifts (one shift per far station, not one per frame), and the
+positions in the report are world positions too. Vsync, the fps cap and low-processor mode are off while
 probing, also with `--go-tier` or a tier the game applies (GOQuality overrides `vsync` and `max_fps` for the run). A
 run that forces
 `--rendering-method` also passes it as `--go-renderer=<method>`: Godot 4.3 has no
@@ -276,8 +280,8 @@ The report (`"version": 2`) has `frame_ms`, `process_ms`, `physics_ms` (each `p5
 `process_ms` includes rendering), `timing`, `passes`, `display`, `hitches` (the 20 worst, with position, chunks
 loading and pipelines compiled on that frame), `hitch_count`, `hitch_threshold_ms`, `pipeline_compiles`, `monitors`
 (`draw_calls`, `primitives`, `objects`, `video_mem_mb`, `texture_mem_mb`, `buffer_mem_mb`, `nodes`, `orphans`,
-`static_mem_mb`, `physics_active_objects`, each `avg` and `max`), `stations`, `streamers` and `warnings`. The game
-quits when the report is written.
+`static_mem_mb`, `physics_active_objects`, each `avg` and `max`), `stations`, `streamers`, `origin` (the GOOrigin's
+`get_stats()` and `path`, or null without one) and `warnings`. The game quits when the report is written.
 
 `timing` splits every measured frame (each part `p50`, `p95`, `p99`, `max`, `mean`):
 
@@ -287,7 +291,7 @@ quits when the report is written.
 | `physics_ms` | in a frame with a physics step: the end of the last draw (headless: the first `SceneTree.physics_frame`) to `process_frame`: physics callbacks (`_integrate_forces`, body and area signals), every `_physics_process`, navigation, the physics step |
 | `render_cpu_ms` | `RenderingServer.get_frame_setup_time_cpu()` plus `viewport_get_measured_render_time_cpu()` |
 | `gpu_ms` | `RenderingServer.viewport_get_measured_render_time_gpu()` |
-| `draw_ms` | `frame_pre_draw` to `frame_post_draw`: CPU rendering plus waiting for the GPU and the display |
+| `draw_ms` | `frame_pre_draw` to `frame_post_draw`: CPU rendering, the updates no viewport times (particles, reflection probes, VoxelGI), and waiting for the GPU and the display |
 | `probe_ms` | the probe's own work |
 
 Render times are measured for the root viewport and the first 16 SubViewports that update every frame
@@ -296,5 +300,6 @@ are 0. `passes` holds the `visible`, `shadow` and `canvas` passes of those viewp
 `primitives` and `draw_calls` (`avg`, `max`). `display` has `server`, `headless`, `refresh_hz`, `vsync_mode`,
 `max_fps`, `low_processor_mode`, `render_thread_separate` and `adapter_type` (`RenderingDevice.DeviceType`; 4 is
 a CPU, i.e. a software renderer). Every station has `frame_ms`, `draw_calls`, `primitives`, the medians of
-`timing` and the averages of `passes`. `optimizer_bench` adds `display.fixed_fps` (the engine keeps `--fixed-fps`
-out of `OS.get_cmdline_args()`) and `bound`: what bounds the frame at each station and over the run.
+`timing`, the averages of `passes` and `camera_pos` (where the camera was in the world on its last measured frame).
+`optimizer_bench` adds `display.fixed_fps` (the engine keeps `--fixed-fps` out of `OS.get_cmdline_args()`) and
+`bound`: what bounds the frame at each station and over the run.
