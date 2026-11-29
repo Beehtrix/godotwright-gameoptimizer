@@ -14,33 +14,45 @@
 <p align="center">
   <a href="https://laaielichter.github.io/godotwright-gameoptimizer/"><b>Website</b></a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#measured">Measured</a> ·
+  <a href="#the-loop">The loop</a> ·
+  <a href="#new-in-030">New in 0.3.0</a> ·
   <a href="#install-for-your-agent">Install</a> ·
   <a href="#tools">Tools</a> ·
   <a href="#in-ci">In CI</a> ·
-  <a href="#limits">Limits</a> ·
-  <a href="https://github.com/laaielichter/Godotwright">Godotwright</a>
+  <a href="#measured">Measured</a> ·
+  <a href="#limits">Limits</a>
 </p>
 
 # Godotwright Game Optimizer
 
-**The performance optimizer for Godot 4 games, built for coding agents.** It reads a project, tells the agent what
-holds the frame rate, memory and load times back, applies the fixes itself, and proves each one with a benchmark and
-a screenshot comparison. Made for heavy open worlds; works on any 3D project. The 2D, audio, load-time and export
-rules apply to every game.
+**Find what makes a Godot 4 game slow, fix it, and prove the fix with a benchmark.** An MCP server and CLI for
+coding agents (Claude Code, Codex, Gemini CLI, Cursor, VS Code) and the developers who work with them. Made for heavy
+open worlds; the 2D, audio, script, load-time and export rules apply to every game.
 
-- **Finds the problem from the files.** The audit needs no Godot and takes under a second on a 20 000-node world.
+- **Finds the problem from the files.** The audit needs no Godot. On the 19 368-node demo world it takes under a
+  second.
 - **Fixes it, reversibly.** World streaming, visibility ranges, light fades, texture and audio compression, quality
   tiers, physics interpolation, the shader baker, a floating origin. Every change is journaled; `undo` restores
   every byte.
-- **Proves it.** The same camera route before and after, frame times, draw calls, memory and a pixel comparison of
-  every screenshot, and what bounds the frame (GPU, CPU rendering, scripts or physics). A fix that does not win is
-  undone.
-- **Keeps it fast.** `check` fails a pull request that breaks a budget and puts the findings on it as SARIF.
+- **Proves it.** The same camera route before and after: frame times, hitches, draw calls, memory, a pixel
+  comparison of every screenshot, and what bounds the frame. A fix that does not win is undone.
+- **Keeps it fast.** `check` fails the pull request that breaks a budget and puts the findings on it as SARIF.
 
 By [laaielichter](https://github.com/laaielichter). MIT. Node 20+, zero dependencies, no build step.
 Part of the **Godotwright** family: [Godotwright](https://github.com/laaielichter/Godotwright) keeps your agent's Godot
 code correct, the Game Optimizer makes the game fast. [Use them together](#use-it-with-godotwright).
+
+**Add it to your agent** (more clients and options under [Install](#install-for-your-agent)):
+
+| Client | How to add it |
+| --- | --- |
+| Claude Code | `/plugin marketplace add laaielichter/godotwright-gameoptimizer`, then `/plugin install gameoptimizer@godotwright-gameoptimizer` |
+| Codex | `codex mcp add gameoptimizer -- npx -y github:laaielichter/godotwright-gameoptimizer mcp` |
+| Gemini CLI | `gemini extensions install https://github.com/laaielichter/godotwright-gameoptimizer` |
+| Cursor | [Add to Cursor](https://cursor.com/en/install-mcp?name=gameoptimizer&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImdpdGh1YjpsYWFpZWxpY2h0ZXIvZ29kb3R3cmlnaHQtZ2FtZW9wdGltaXplciIsIm1jcCJdfQ%3D%3D) |
+| VS Code | [Install in VS Code](https://insiders.vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522gameoptimizer%2522%252C%2522type%2522%253A%2522stdio%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522github%253Alaaielichter%252Fgodotwright-gameoptimizer%2522%252C%2522mcp%2522%255D%257D) (Copilot agent mode) |
+
+Then ask your agent: *"Optimize my Godot game and prove each fix with a benchmark."*
 
 <p align="center">
   <img src="docs/assets/audit.svg" alt="Terminal output of gameoptimizer audit on the demo world: score 7/100, high findings such as 16k identical meshes as separate nodes and 260 lights that never fade out, each with a fix command, and the plan." width="100%">
@@ -56,11 +68,90 @@ npx -y github:laaielichter/godotwright-gameoptimizer audit ./world
 npx -y github:laaielichter/godotwright-gameoptimizer costmap ./world
 ```
 
-On your own game: `audit path/to/project`. To let your agent do the whole loop, [add the MCP server](#install-for-your-agent).
+What `audit` prints on the demo (trimmed, paths shortened):
+
+```text
+Open World Demo  (Godot 4.7, forward_plus, 27 files, 2 scripts)
+  world/world.tscn: 19368 nodes, 17837 mesh instances (11 unique), 0 multimesh instances, 4846k triangles, ...
+    worst view: 4787k triangles, 17403 surfaces in range (cells of 128 m)
+  textures: 7, about 28 MB of VRAM
+  score 7/100   high 4  medium 7  low 5
+
+HIGH   16k identical meshes are separate nodes (5 kinds)   [world/repeated-mesh-nodes]
+       fix: gameoptimizer fix instancing ./world --scene world/world.tscn
+HIGH   14k small objects are drawn at any distance   [world/no-visibility-range]
+       fix: gameoptimizer fix ranges ./world --scene world/world.tscn
+HIGH   260 of 260 omni and spot lights never fade out (260 cast shadows)   [world/lights-without-distance-fade]
+       fix: gameoptimizer fix lights ./world --scene world/world.tscn
+HIGH   One scene holds a 2400 m world with 17k placed objects   [world/monolithic-scene]
+       fix: gameoptimizer fix partition ./world --scene world/world.tscn
+...
+Plan:
+  1. Install the runtime kit (quality tiers, governor, streamer, spawn queue, prewarm, probe)
+     gameoptimizer fix install ./world   (safe)
+  2. Write the recommended project settings
+     gameoptimizer fix settings ./world   (safe)
+  3. VRAM-compress and mipmap the textures used in 3D, then re-import
+     gameoptimizer fix textures ./world   (reimport)
+  ...
+Measure first: gameoptimizer bench --label baseline. After each step: bench --label <name>, compare <name>.
+```
+
+Every finding carries its evidence (nodes, files, lines) and the command that fixes it. On your own game:
+`audit path/to/project`. To let your agent run the whole loop, [add the MCP server](#install-for-your-agent).
 
 <p align="center">
   <img src="docs/assets/costmap.svg" alt="World cost map of the 2.4 km demo world: 16 by 16 cells, hot in the centre, with eight numbered benchmark stations on a dashed route. Worst view 4.8 million triangles." width="70%">
 </p>
+
+## The loop
+
+Audit, fix one step, benchmark, compare. Keep what wins, undo what does not.
+
+```text
+optimizer_status                        where am I, and the next call        no Godot
+optimizer_audit                         findings + plan                      no Godot
+optimizer_bench   label=baseline        frame times, hitches, draws, memory, screenshots, what bounds the frame
+optimizer_fix     fix=<step>            one step of the plan (dry_run to preview)
+optimizer_bench   label=<step>
+optimizer_compare run=<step>            better / same / worse, picture same / changed, which part moved
+        keep it, or optimizer_undo
+optimizer_check                         budgets in CI (exit 1 on a fail)     no Godot
+```
+
+On the CLI the same steps are `status`, `audit`, `bench --label baseline`, `fix <step>`, `bench --label <step>`,
+`compare <step>`, `undo` and `check`.
+
+Keep a fix only when `compare` says "improvement, picture unchanged". On "mixed" (faster at p50, slower at p99) or
+"more hitches", look at the hitches, then tune or undo. When the picture was not compared (fly mode, headless, no
+display), measure both runs in `stations` mode with a display first. The bound of the baseline says which steps
+matter: when the frame is GPU-bound, settings and textures matter more than nodes; when it is CPU-bound in
+rendering, ranges, instancing and partition do. The audit's plan marks those steps.
+
+## New in 0.3.0
+
+The five biggest changes. The full list is in the [CHANGELOG](CHANGELOG.md).
+
+1. **What bounds the frame.** The probe splits every frame into script, physics, CPU rendering and GPU time.
+   `bench` names the bound per station and over the run (`gpu`, `cpu-render`, `script`, `physics`, `vsync`, or
+   `unknown` with the reason, such as headless or a software renderer) and the fixes that matter most for it.
+   `compare` says which part a fix moved, and which part to cut next.
+2. **Export rules and the `export` fix.** The audit flags presets without the shader baker on Godot 4.5+ (Forward+
+   and Mobile), scripts exported as text, files the game loads that a preset leaves out, and unused files a preset
+   still packs. `fix export` turns on the shader baker and compressed binary scripts in `export_presets.cfg`, and
+   nothing else.
+3. **Physics feel.** The audit finds interpolation off while scripts move bodies below 120 ticks (judder on 120 to
+   165 Hz screens), the default cap of 8 steps per frame with 100 or more moving bodies, and cameras that copy a body
+   in `_process`. `fix physics` turns interpolation on and, with `max_steps`, sets the cap.
+4. **GOOrigin, a floating origin.** `fix origin` adds it under the world scene's root. Past 2 km from the origin the
+   world moves back by whole cells in one physics frame. Bodies keep their velocity, streamers keep what they loaded.
+5. **GOStreamer generator sources.** A world your code builds can now stream:
+   `streamer.register_source(&"terrain", 64.0, build_cell, release_cell)` builds each cell on a worker thread as it
+   comes in range, with the same frame budget, radii and prediction as chunk scenes.
+
+Also new: budgets, a findings baseline and SARIF in [`optimizer_check`](#in-ci), `optimizer_status`,
+`optimizer_history`, `optimizer_report`, `optimizer_unused`, `target` (desktop, mobile, web, Steam Deck, VR), the
+Claude Code plugin and the Gemini CLI extension.
 
 ## What it solves
 
@@ -90,66 +181,6 @@ engine leaves to you, and what this tool does about it.
 | **Importing on a machine without a GPU hangs** on VRAM-compressed textures (the GPU compressor runs on a software driver). | `import` and `bench` select the CPU compressor for the length of the import. |
 
 Everything an agent changes is journaled: `undo` restores every byte.
-
-## Measured
-
-Two runs on the demo world (`gameoptimizer demo`), every number from `bench` and `compare`. The machine is a
-4-core container without a GPU: rendering is Mesa's software Vulkan driver (llvmpipe), so milliseconds only compare
-with each other. Counts and memory are exact.
-
-**The 2.4 km world, 19 371 nodes, flown through headless** (script, scene and streaming cost, no rendering):
-
-| | Before | After `install settings textures lights ranges partition` |
-| --- | ---: | ---: |
-| Frame time p50 (CPU side) | 8.19 ms | **1.31 ms** |
-| Frame time p99 | 19.66 ms | **5.31 ms** |
-| Hitches during the flight | 66 | **5** |
-| Nodes in the tree (max) | 19 371 | **7 877** |
-| Static memory | 91 MB | 85 MB |
-
-**A 900 m world, rendered at 8 stations**, step by step, each compared with the step before:
-
-| Step | Nodes | Objects drawn | Draw calls | Picture | Verdict of `compare` |
-| --- | ---: | ---: | ---: | --- | --- |
-| baseline | 3 127 | 2 033 | 117 | | |
-| settings, textures, lights, ranges | 3 130 | 1 658 | 99 | changed on purpose: mipmaps end the shimmer | better |
-| + partition with stand-ins | 1 662 | 810 | 335 | **same** (0.4% of pixels) | fewer nodes and culled objects; more draw calls |
-| instancing instead (tried, undone) | 928 | 422 | 264 | **same** (0.0%) | regression on this renderer: undone |
-
-What the numbers say, without rounding in our favour:
-
-- Forward+ already draws identical meshes in a handful of draw calls (2 033 objects in 117 calls). Merging them
-  into MultiMeshes, by `instancing` or in stand-ins, removes nodes and culling work but adds draw calls and culls
-  more coarsely. On a software renderer that cost more frame time than it saved (+13%); on a GPU a few hundred
-  draw calls are cheap and the CPU side is what the first table shows. That is why the tool measures, and why
-  `instancing` is marked optional. Measure on your target and keep what wins there.
-- The picture comparison caught three real mistakes while this tool was built (a too-early light fade, forest
-  chunks unloaded too soon, a day cycle that made runs incomparable). That gate is in every `compare`.
-- With streaming, video memory rose by 40 MB at one point: the omni shadow atlas, which Godot allocates the first
-  time a shadowed lamp is drawn.
-
-Reproduce: `gameoptimizer demo /tmp/world`, then the loop below.
-
-**Before and after, station 2 of a 900 m world** (1280x720, Godot 4.7.2, same machine, run on 28 November 2026), the
-safe steps only: `install settings textures lights ranges`.
-
-| Before | After |
-| --- | --- |
-| ![Baseline: the ground and the tree crowns shimmer with a moire pattern](docs/assets/before.jpg) | ![After: mipmapped textures, the ground and the crowns are smooth](docs/assets/after.jpg) |
-
-| Over all 8 stations | Before | After | |
-| --- | ---: | ---: | --- |
-| Draw calls (avg) | 133 | 111 | -16% |
-| Objects drawn (avg) | 3 804 | 3 205 | -16% |
-| Texture memory (max) | 200 MB | 177 MB | -11% |
-| Video memory (max) | 221 MB | 202 MB | -8% |
-| Frame time p50 (software renderer) | 629 ms | 672 ms | **+7%, worse** |
-
-`compare` called this run a regression, and it was right to: on the software renderer the frame time went up. We
-have not isolated the cause; texture filtering with mipmaps, which a CPU rasterizer pays for in full, is the likely
-suspect (the 16x anisotropic level that `settings` wrote in this run does not apply to the demo's materials, which
-use the default filter). The picture changed on purpose (up to 6% of pixels): mipmaps end the moire on the
-ground and in the leaves. On a GPU, measure again and keep what wins there.
 
 ## Install for your agent
 
@@ -190,7 +221,8 @@ gemini extensions config godotwright-gameoptimizer GODOT   # optional: the Godot
 code --add-mcp '{"name":"gameoptimizer","type":"stdio","command":"npx","args":["-y","github:laaielichter/godotwright-gameoptimizer","mcp"]}'
 ```
 
-**Codex** (`~/.codex/config.toml`)
+**Codex**: `codex mcp add gameoptimizer -- npx -y github:laaielichter/godotwright-gameoptimizer mcp`, or in
+`~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.gameoptimizer]
@@ -226,58 +258,10 @@ Measuring needs Godot 4 (4.3 or newer; developed against 4.7.2): pass `godot` or
 exist or cannot run is an error; it never falls back to another godot on the PATH. The audit, the cost map, `check`
 without measured budgets and every fix work without Godot.
 
-## Use it with Godotwright
-
-[**Godotwright**](https://github.com/laaielichter/Godotwright) ([website](https://laaielichter.github.io/Godotwright/))
-is the coding toolkit for Godot agents: the real Godot 4.7 API offline, a scored review of every script that catches
-Godot 3 habits, scenes that merge in git, and `bisect` to find the commit that broke it. Godotwright makes sure what
-the agent writes is right; the Game Optimizer makes sure it runs well. Both are MCP servers, so one agent can use both:
-
-```sh
-claude mcp add godotwright -- npx -y godotwright mcp
-claude mcp add gameoptimizer -- npx -y github:laaielichter/godotwright-gameoptimizer mcp
-```
-
-A good order: `godotwright review` until the scripts are clean, then `optimizer_audit` and the measure-fix-compare loop.
-
-## Worlds built from code
-
-```sh
-gameoptimizer census path/to/project            # or: --pack game.pck
-gameoptimizer fix policy path/to/project
-gameoptimizer census path/to/project --label after
-```
-
-On the demo built by a script (`gameoptimizer demo /tmp/w --procedural`, 1 101 mesh instances) the first census
-reports 1 100 objects without a visibility range, 300 materials used by one object each and a 1024 px texture made
-at run time, all traced to `world_builder.gd`. After `fix policy` the second census counts 1 object without a range
-(the ground), no tiny shadow casters and no lights without a fade.
-
-To stream such a world, wrap the code that builds one cell in a GOStreamer generator source:
-`streamer.register_source(&"terrain", 64.0, build_cell, release_cell)`. `build_cell(cell: Vector3i) -> Node` runs on
-a worker thread; the streamer attaches its nodes within the frame budget and gives them back when the cell leaves.
-See the [runtime kit README](runtime/addons/gameoptimizer/README.md#worlds-built-from-code-generator-sources).
-
-## The loop
-
-```text
-optimizer_status                        where am I, and the next call        no Godot
-optimizer_audit                         findings + plan                      no Godot
-optimizer_bench   label=baseline        frame times, hitches, draws, memory, screenshots, what bounds the frame
-optimizer_fix     fix=<step>            one step of the plan (dry_run to preview)
-optimizer_bench   label=<step>
-optimizer_compare run=<step>            better / same / worse, picture same / changed, which part moved
-        keep it, or optimizer_undo
-optimizer_check                         budgets in CI (exit 1 on a fail)     no Godot
-```
-
-Keep a fix only when `compare` says "improvement, picture unchanged". On "mixed" (faster at p50, slower at p99) or
-"more hitches", look at the hitches, then tune or undo. When the picture was not compared (fly mode, headless, no
-display), measure both runs in `stations` mode with a display first. The bound of the baseline says which steps
-matter: when the frame is GPU-bound, settings and textures matter more than nodes; when it is CPU-bound in
-rendering, ranges, instancing and partition do. The audit's plan marks those steps.
-
 ## Tools
+
+Sixteen tools. Each is also a CLI command (`gameoptimizer <command> --json`); `gameoptimizer tools` prints their
+input schemas.
 
 | Tool | CLI | What it does |
 | --- | --- | --- |
@@ -362,6 +346,7 @@ rendering, ranges, instancing and partition do. The audit's plan marks those ste
 - **The runtime kit**: installed but no quality tier ever applied; the audit names the findings that stay quiet
   because of it.
 
+
 ## In CI
 
 `optimizer_check` turns "it got slower" into a failing check on the pull request that made it slower. It reads
@@ -438,6 +423,98 @@ origin.origin_shifted.connect(_on_origin_shifted)   # GOOrigin: move the positio
 floating origin) is added by `origin`. The full API is in
 [runtime/addons/gameoptimizer/README.md](runtime/addons/gameoptimizer/README.md).
 
+## Worlds built from code
+
+```sh
+gameoptimizer census path/to/project            # or: --pack game.pck
+gameoptimizer fix policy path/to/project
+gameoptimizer census path/to/project --label after
+```
+
+On the demo built by a script (`gameoptimizer demo /tmp/w --procedural`, 1 101 mesh instances) the first census
+reports 1 100 objects without a visibility range, 300 materials used by one object each and a 1024 px texture made
+at run time, all traced to `world_builder.gd`. After `fix policy` the second census counts 1 object without a range
+(the ground), no tiny shadow casters and no lights without a fade.
+
+To stream such a world, wrap the code that builds one cell in a GOStreamer generator source:
+`streamer.register_source(&"terrain", 64.0, build_cell, release_cell)`. `build_cell(cell: Vector3i) -> Node` runs on
+a worker thread; the streamer attaches its nodes within the frame budget and gives them back when the cell leaves.
+See the [runtime kit README](runtime/addons/gameoptimizer/README.md#worlds-built-from-code-generator-sources).
+
+## Use it with Godotwright
+
+[**Godotwright**](https://github.com/laaielichter/Godotwright) ([website](https://laaielichter.github.io/Godotwright/))
+is the coding toolkit for Godot agents: the real Godot 4.7 API offline, a scored review of every script that catches
+Godot 3 habits, scenes that merge in git, and `bisect` to find the commit that broke it. Godotwright makes sure what
+the agent writes is right; the Game Optimizer makes sure it runs well. Both are MCP servers, so one agent can use both:
+
+```sh
+claude mcp add godotwright -- npx -y godotwright mcp
+claude mcp add gameoptimizer -- npx -y github:laaielichter/godotwright-gameoptimizer mcp
+```
+
+A good order: `godotwright review` until the scripts are clean, then `optimizer_audit` and the measure-fix-compare loop.
+
+## Measured
+
+Two runs on the demo world (`gameoptimizer demo`), every number from `bench` and `compare`. The machine is a
+4-core container without a GPU: rendering is Mesa's software Vulkan driver (llvmpipe), so milliseconds only compare
+with each other. Counts and memory are exact.
+
+**The 2.4 km world, 19 371 nodes, flown through headless** (script, scene and streaming cost, no rendering):
+
+| | Before | After `install settings textures lights ranges partition` |
+| --- | ---: | ---: |
+| Frame time p50 (CPU side) | 8.19 ms | **1.31 ms** |
+| Frame time p99 | 19.66 ms | **5.31 ms** |
+| Hitches during the flight | 66 | **5** |
+| Nodes in the tree (max) | 19 371 | **7 877** |
+| Static memory | 91 MB | 85 MB |
+
+**A 900 m world, rendered at 8 stations**, step by step, each compared with the step before:
+
+| Step | Nodes | Objects drawn | Draw calls | Picture | Verdict of `compare` |
+| --- | ---: | ---: | ---: | --- | --- |
+| baseline | 3 127 | 2 033 | 117 | | |
+| settings, textures, lights, ranges | 3 130 | 1 658 | 99 | changed on purpose: mipmaps end the shimmer | better |
+| + partition with stand-ins | 1 662 | 810 | 335 | **same** (0.4% of pixels) | fewer nodes and culled objects; more draw calls |
+| instancing instead (tried, undone) | 928 | 422 | 264 | **same** (0.0%) | regression on this renderer: undone |
+
+What the numbers say, without rounding in our favour:
+
+- Forward+ already draws identical meshes in a handful of draw calls (2 033 objects in 117 calls). Merging them
+  into MultiMeshes, by `instancing` or in stand-ins, removes nodes and culling work but adds draw calls and culls
+  more coarsely. On a software renderer that cost more frame time than it saved (+13%); on a GPU a few hundred
+  draw calls are cheap and the CPU side is what the first table shows. That is why the tool measures, and why
+  `instancing` is marked optional. Measure on your target and keep what wins there.
+- The picture comparison caught three real mistakes while this tool was built (a too-early light fade, forest
+  chunks unloaded too soon, a day cycle that made runs incomparable). That gate is in every `compare`.
+- With streaming, video memory rose by 40 MB at one point: the omni shadow atlas, which Godot allocates the first
+  time a shadowed lamp is drawn.
+
+Reproduce: `gameoptimizer demo /tmp/world`, then [the loop](#the-loop).
+
+**Before and after, station 2 of a 900 m world** (1280x720, Godot 4.7.2, same machine, run on 28 November 2026), the
+safe steps only: `install settings textures lights ranges`.
+
+| Before | After |
+| --- | --- |
+| ![Baseline: the ground and the tree crowns shimmer with a moire pattern](docs/assets/before.jpg) | ![After: mipmapped textures, the ground and the crowns are smooth](docs/assets/after.jpg) |
+
+| Over all 8 stations | Before | After | |
+| --- | ---: | ---: | --- |
+| Draw calls (avg) | 133 | 111 | -16% |
+| Objects drawn (avg) | 3 804 | 3 205 | -16% |
+| Texture memory (max) | 200 MB | 177 MB | -11% |
+| Video memory (max) | 221 MB | 202 MB | -8% |
+| Frame time p50 (software renderer) | 629 ms | 672 ms | **+7%, worse** |
+
+`compare` called this run a regression, and it was right to: on the software renderer the frame time went up. We
+have not isolated the cause; texture filtering with mipmaps, which a CPU rasterizer pays for in full, is the likely
+suspect (the 16x anisotropic level that `settings` wrote in this run does not apply to the demo's materials, which
+use the default filter). The picture changed on purpose (up to 6% of pixels): mipmaps end the moire on the
+ground and in the leaves. On a GPU, measure again and keep what wins there.
+
 ## Limits
 
 - The audit reads text scenes and resources (`.tscn`, `.tres`) and glTF models. Binary `.scn` and `.res` files are
@@ -464,17 +541,17 @@ floating origin) is added by `origin`. The full API is in
   memory there.
 - Godot 3 projects are refused: convert them in Godot 4 first.
 
-## Development
+## Contributing
+
+Issues and pull requests are welcome. A finding that was wrong on your project, or a `compare` report from a real
+GPU, helps the most. Start with [CONTRIBUTING.md](CONTRIBUTING.md); [AGENTS.md](AGENTS.md) has the layout and the
+rules, and issues marked `good first issue` are a good place to begin.
 
 ```sh
 npm test                      # no dependencies, no Godot
 GO_TEST_GODOT=1 npm test      # also runs the runtime kit and a full optimize-and-measure in Godot
 node scripts/sync-version.mjs # after a version change in package.json: server.json, the plugin, the extension
 ```
-
-See [AGENTS.md](AGENTS.md) for the layout and the rules, and [CONTRIBUTING.md](CONTRIBUTING.md) for how to help.
-Issues and pull requests are welcome; a finding that was wrong on your project, or a `compare` report from a real
-GPU, helps the most.
 
 If the optimizer saved you a profiling session, a star helps other Godot developers find it.
 

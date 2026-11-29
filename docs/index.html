@@ -3,136 +3,264 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Godotwright Game Optimizer</title>
-<meta name="description" content="Performance optimizer for Godot 4 games, built for coding agents. Audits a project from its files, predicts rendering cost across an open world, applies reversible fixes and proves each one with benchmarks and screenshot comparison. MCP server and CLI, MIT.">
+<title>Godotwright Game Optimizer: make Godot 4 games faster, measured</title>
+<meta name="description" content="Performance optimizer for Godot 4 games, built for coding agents. An MCP server and CLI that audits a project from its files, applies reversible fixes, proves each one with a benchmark and a screenshot comparison, and fails a pull request that breaks a budget. MIT, zero dependencies.">
+<link rel="canonical" href="https://laaielichter.github.io/godotwright-gameoptimizer/">
+<meta name="author" content="laaielichter">
+<meta name="theme-color" content="#0b1622">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Godotwright">
 <meta property="og:title" content="Godotwright Game Optimizer">
-<meta property="og:description" content="Find what slows your Godot 4 game. Fix it. Prove it with a benchmark. MCP server + CLI for coding agents.">
-<meta property="og:image" content="https://laaielichter.github.io/godotwright-gameoptimizer/assets/social-preview.png">
+<meta property="og:description" content="Find what slows your Godot 4 game. Fix it. Prove it with a benchmark. MCP server and CLI for coding agents, with budgets and SARIF for CI.">
 <meta property="og:url" content="https://laaielichter.github.io/godotwright-gameoptimizer/">
+<meta property="og:image" content="https://laaielichter.github.io/godotwright-gameoptimizer/assets/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="Godotwright Game Optimizer: find what slows your Godot 4 game, fix it, prove it with a benchmark">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Godotwright Game Optimizer">
+<meta name="twitter:description" content="Find what slows your Godot 4 game. Fix it. Prove it with a benchmark. MCP server and CLI for coding agents.">
+<meta name="twitter:image" content="https://laaielichter.github.io/godotwright-gameoptimizer/assets/social-preview.png">
+<meta name="twitter:image:alt" content="Godotwright Game Optimizer: find what slows your Godot 4 game, fix it, prove it with a benchmark">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310273a'/%3E%3Crect x='5' y='5' width='10' height='10' rx='2' fill='%23e3c344'/%3E%3Crect x='17' y='5' width='10' height='10' rx='2' fill='%23d62839'/%3E%3Crect x='5' y='17' width='10' height='10' rx='2' fill='%232f9e6e'/%3E%3Crect x='17' y='17' width='10' height='10' rx='2' fill='%23f39a35'/%3E%3C/svg%3E">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Godotwright Game Optimizer",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "Windows, macOS, Linux (Node.js 20+)",
+  "softwareVersion": "0.3.0",
+  "license": "https://opensource.org/licenses/MIT",
+  "url": "https://laaielichter.github.io/godotwright-gameoptimizer/",
+  "codeRepository": "https://github.com/laaielichter/godotwright-gameoptimizer",
+  "description": "Performance optimizer for Godot 4 games, built for coding agents: MCP server and CLI.",
+  "author": { "@type": "Person", "name": "laaielichter", "url": "https://github.com/laaielichter" },
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+}
+</script>
 <style>
 :root {
-  --bg: #f7f9fb; --panel: #ffffff; --ink: #0f1b26; --muted: #556575; --line: #dde4ea;
-  --accent: #2f6fa3; --accent-2: #1a7f4b; --code-bg: #0d1117; --code-ink: #e6edf3;
-  --high: #c9302c; --med: #b7791f; --chip: #eaf2f8;
+  --bg: #f7f9fb; --panel: #ffffff; --ink: #0f1b26; --muted: #4f5f6f; --line: #dde4ea;
+  --accent: #2a6597; --accent-2: #1a7f4b; --code-bg: #0d1117; --code-ink: #e6edf3;
+  --high: #b42a26; --chip: #eaf2f8; --btn: #2a6597; --btn-ink: #ffffff; --btn-hover: #21557f;
+  --focus: #1f6fd1;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #0b131b; --panel: #111c27; --ink: #e6edf3; --muted: #93a4b4; --line: #22313f;
-    --accent: #6cb0e6; --accent-2: #7ee787; --code-bg: #070b10; --high: #ff7b72; --med: #f0b72f; --chip: #16283a;
+    --bg: #0b131b; --panel: #111c27; --ink: #e6edf3; --muted: #9aabbb; --line: #22313f;
+    --accent: #7dbbea; --accent-2: #7ee787; --code-bg: #070b10; --high: #ff7b72; --chip: #16283a;
+    --btn: #2a6597; --btn-ink: #ffffff; --btn-hover: #3473aa; --focus: #8cc8ff;
   }
 }
 :root[data-theme="dark"] {
-  --bg: #0b131b; --panel: #111c27; --ink: #e6edf3; --muted: #93a4b4; --line: #22313f;
-  --accent: #6cb0e6; --accent-2: #7ee787; --code-bg: #070b10; --high: #ff7b72; --med: #f0b72f; --chip: #16283a;
+  --bg: #0b131b; --panel: #111c27; --ink: #e6edf3; --muted: #9aabbb; --line: #22313f;
+  --accent: #7dbbea; --accent-2: #7ee787; --code-bg: #070b10; --high: #ff7b72; --chip: #16283a;
+  --btn: #2a6597; --btn-ink: #ffffff; --btn-hover: #3473aa; --focus: #8cc8ff;
 }
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
-body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+html { scroll-behavior: smooth; scroll-padding-top: 64px; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow-wrap: break-word; }
 a { color: var(--accent); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
 img { max-width: 100%; height: auto; display: block; }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+code { font-size: .92em; }
 .wrap { max-width: 1080px; margin: 0 auto; padding: 0 16px; }
-nav { position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
-nav .wrap { display: flex; gap: 18px; align-items: center; height: 56px; overflow-x: auto; white-space: nowrap; }
-nav .brand { font-weight: 800; color: var(--ink); text-decoration: none; margin-right: auto; }
-nav a { text-decoration: none; color: var(--muted); font-size: 15px; }
-nav a:hover { color: var(--ink); }
-nav .gh { color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; }
-header.hero { background: linear-gradient(135deg, #0b1622, #10273a); color: #fff; padding: 72px 0 56px; }
-.hero h1 { font-size: clamp(36px, 6vw, 60px); line-height: 1.05; margin: 0 0 18px; letter-spacing: -0.02em; }
-.hero .kicker { color: #8fb8d8; font-weight: 700; letter-spacing: .14em; font-size: 14px; text-transform: uppercase; }
-.hero p.lead { font-size: clamp(18px, 2.4vw, 22px); color: #d7e3ee; max-width: 680px; margin: 0 0 28px; }
-.cmd { display: flex; align-items: center; gap: 10px; background: #070b10; border: 1px solid #2a3f52; border-radius: 10px; padding: 12px 14px; max-width: 720px; }
-.cmd code { color: #7ee787; font-size: 15px; overflow-x: auto; white-space: nowrap; flex: 1; }
-.cmd button { flex: none; background: #1f3448; color: #fff; border: 0; border-radius: 6px; padding: 6px 12px; font: inherit; font-size: 14px; cursor: pointer; }
-.cmd button:hover { background: #2a4560; }
-.hero .ctas { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 22px; }
-.btn { display: inline-block; padding: 10px 18px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 16px; }
-.btn.primary { background: #478cbf; color: #fff; }
-.btn.ghost { border: 1px solid #3a5670; color: #fff; }
-.facts { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 26px; color: #a9bfd2; font-size: 15px; }
+.skip { position: absolute; left: 8px; top: -60px; z-index: 10; background: var(--panel); color: var(--ink); padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); }
+.skip:focus { top: 8px; }
+nav { position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--bg) 90%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+nav .wrap { display: flex; gap: 18px; align-items: center; height: 56px; }
+nav .brand { font-weight: 800; color: var(--ink); text-decoration: none; margin-right: auto; white-space: nowrap; }
+nav .links { display: flex; gap: 16px; overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
+nav .links a { text-decoration: none; color: var(--muted); font-size: 15px; padding: 4px 0; }
+nav .links a:hover { color: var(--ink); }
+nav .gh { color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; text-decoration: none; font-size: 15px; white-space: nowrap; }
+.theme { background: none; border: 1px solid var(--line); color: var(--ink); border-radius: 8px; padding: 4px 9px; cursor: pointer; font: inherit; font-size: 14px; }
+@media (max-width: 760px) { nav .links { display: none; } nav .wrap { gap: 10px; } }
+
+header.hero { background: linear-gradient(135deg, #0b1622, #10273a); color: #fff; padding: 64px 0 56px; }
+.hero .kicker { color: #9cc4e2; font-weight: 700; letter-spacing: .12em; font-size: 14px; text-transform: uppercase; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-bottom: 14px; }
+.hero .kicker a { color: inherit; text-decoration: none; }
+.hero .new { background: #1d3a52; color: #e6f2fb; border-radius: 999px; padding: 2px 12px; letter-spacing: .02em; text-transform: none; font-weight: 600; text-decoration: none; }
+.hero .new:hover { background: #26496a; }
+.hero h1 { font-size: clamp(34px, 6vw, 58px); line-height: 1.06; margin: 0 0 18px; letter-spacing: -0.02em; }
+.hero p.lead { font-size: clamp(18px, 2.4vw, 21px); color: #d7e3ee; max-width: 700px; margin: 0 0 26px; }
+.hero-grid { display: grid; gap: 32px; grid-template-columns: 1fr; }
+.hero-grid .term { max-width: 780px; }
+.term { background: #070b10; border: 1px solid #2a3f52; border-radius: 12px; overflow: hidden; }
+.term .bar { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-bottom: 1px solid #1c2b38; color: #9fb3c5; font-size: 13px; }
+.term pre { margin: 0; padding: 14px 16px; color: #e6edf3; font-size: 14px; line-height: 1.7; overflow-x: auto; }
+.term .c { color: #8b9aa8; } .term .p { color: #7ee787; user-select: none; }
+.copy { flex: none; background: #1f3448; color: #fff; border: 0; border-radius: 6px; padding: 5px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+.copy:hover { background: #2a4560; }
+.ctas { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 22px; }
+.btn { display: inline-block; padding: 11px 18px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 16px; line-height: 1.3; }
+.btn.primary { background: var(--btn); color: var(--btn-ink); }
+.btn.primary:hover { background: var(--btn-hover); }
+.btn.ghost { border: 1px solid var(--line); color: var(--ink); }
+.hero .btn.primary { background: #2f6fa3; } .hero .btn.primary:hover { background: #3a80b8; }
+.hero .btn.ghost { border-color: #4a6680; color: #fff; }
+.facts { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 26px 0 0; padding: 0; list-style: none; color: #b4c8d9; font-size: 15px; }
+
 section { padding: 64px 0; border-bottom: 1px solid var(--line); }
-h2 { font-size: clamp(26px, 3.6vw, 36px); margin: 0 0 10px; letter-spacing: -0.01em; }
+h2 { font-size: clamp(26px, 3.6vw, 36px); line-height: 1.2; margin: 0 0 10px; letter-spacing: -0.01em; }
+h3 { line-height: 1.3; }
 .sub { color: var(--muted); max-width: 760px; margin: 0 0 30px; }
 .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.grid.five { grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); }
+.grid.three { grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
 .card h3 { margin: 0 0 6px; font-size: 18px; }
 .card p { margin: 0; color: var(--muted); font-size: 15.5px; }
+.card p + p { margin-top: 8px; }
 .step { font: 700 13px ui-monospace, monospace; color: var(--accent-2); display: block; margin-bottom: 6px; }
+.tag-new { display: inline-block; font: 700 12px ui-monospace, monospace; color: var(--accent-2); border: 1px solid currentColor; border-radius: 999px; padding: 0 8px; margin-left: 6px; vertical-align: 2px; }
 .figure { border-radius: 14px; overflow: hidden; border: 1px solid var(--line); background: var(--code-bg); }
 .caption { color: var(--muted); font-size: 14px; margin-top: 10px; }
 .compare { position: relative; overflow: hidden; border-radius: 14px; border: 1px solid var(--line); aspect-ratio: 16 / 9; user-select: none; touch-action: pan-y; background: #000; }
+.compare:focus-within { outline: 3px solid var(--focus); outline-offset: 2px; }
 .compare img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .compare .after { clip-path: inset(0 0 0 50%); }
-.compare .bar { position: absolute; top: 0; bottom: 0; left: 50%; width: 3px; background: #fff; transform: translateX(-50%); pointer-events: none; }
-.compare .bar::after { content: "⇆"; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 38px; height: 38px; border-radius: 50%; background: #fff; color: #0f1b26; display: grid; place-items: center; font-size: 18px; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
-.compare .tag { position: absolute; top: 12px; padding: 3px 10px; border-radius: 999px; background: rgba(0,0,0,.6); color: #fff; font-size: 13px; font-weight: 600; }
-.compare .tag.l { left: 12px; } .compare .tag.r { right: 12px; }
+.compare .divider { position: absolute; top: 0; bottom: 0; left: 50%; width: 3px; background: #fff; transform: translateX(-50%); pointer-events: none; }
+.compare .divider::after { content: "\21C6"; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 38px; height: 38px; border-radius: 50%; background: #fff; color: #0f1b26; display: grid; place-items: center; font-size: 18px; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+.compare .lbl { position: absolute; top: 12px; padding: 3px 10px; border-radius: 999px; background: rgba(0,0,0,.7); color: #fff; font-size: 13px; font-weight: 600; }
+.compare .lbl.l { left: 12px; } .compare .lbl.r { right: 12px; }
 .compare input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: ew-resize; margin: 0; }
 table { width: 100%; border-collapse: collapse; font-size: 15.5px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+caption { text-align: left; font-weight: 700; padding: 0 0 8px; }
 th, td { padding: 10px 14px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 tr:last-child td { border-bottom: 0; }
 th { background: var(--chip); font-size: 14px; }
+tbody th { background: none; font-size: 15.5px; font-weight: 400; }
 .scroll { overflow-x: auto; }
+#tools td:nth-child(2) { white-space: nowrap; }
+@media (max-width: 600px) {
+  #tools thead { display: none; }
+  #tools tr { display: grid; grid-template-columns: auto 1fr; border-bottom: 1px solid var(--line); }
+  #tools td, #tools th { border-bottom: 0; }
+  #tools tbody th[scope="rowgroup"] { grid-column: 1 / -1; }
+  #tools td:nth-child(1) { padding-bottom: 2px; }
+  #tools td:nth-child(2) { padding-bottom: 2px; color: var(--muted); }
+  #tools td:nth-child(3) { grid-column: 1 / -1; padding-top: 2px; }
+}
 .better { color: var(--accent-2); font-weight: 700; }
+.worse { color: var(--high); font-weight: 700; }
 pre.code { background: var(--code-bg); color: var(--code-ink); padding: 16px 18px; border-radius: 12px; overflow-x: auto; font-size: 14.5px; line-height: 1.55; margin: 0; }
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
-.tabs button { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 6px 12px; font: inherit; font-size: 14.5px; cursor: pointer; }
-.tabs button[aria-selected="true"] { background: var(--accent); color: #fff; border-color: var(--accent); }
+.tabs [role="tab"] { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 7px 12px; font: inherit; font-size: 14.5px; cursor: pointer; }
+.tabs [role="tab"][aria-selected="true"] { background: var(--btn); color: var(--btn-ink); border-color: var(--btn); }
+.panel-note { color: var(--muted); font-size: 15px; margin: 10px 0 0; }
 .two { display: grid; gap: 28px; grid-template-columns: 1fr; }
 @media (min-width: 880px) { .two { grid-template-columns: 1.1fr .9fr; align-items: start; } }
+.two > *, .hero-grid > *, .grid > * { min-width: 0; }
 ul.clean { padding-left: 20px; margin: 0; } ul.clean li { margin: 6px 0; }
 .note { background: var(--chip); border-radius: 12px; padding: 14px 18px; font-size: 15.5px; }
+.group { margin: 28px 0 8px; font-size: 18px; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 24px; padding: 0; list-style: none; }
+.chips li { background: var(--chip); border-radius: 999px; padding: 3px 12px; font: 600 14px ui-monospace, monospace; }
+.stack > * { min-width: 0; }
+#ci p code, #ci li code { white-space: nowrap; }
+.final { text-align: center; }
+.final .sub { margin-left: auto; margin-right: auto; }
+.final .ctas { justify-content: center; }
 footer { padding: 40px 0 60px; color: var(--muted); font-size: 15px; }
-.theme { background: none; border: 1px solid var(--line); color: var(--ink); border-radius: 8px; padding: 4px 9px; cursor: pointer; font: inherit; font-size: 14px; }
+footer p { margin: 6px 0; }
 </style>
 </head>
 <body>
-<nav><div class="wrap">
+<a class="skip" href="#main">Skip to content</a>
+<nav aria-label="Main"><div class="wrap">
   <a class="brand" href="#top">Game Optimizer</a>
-  <a href="#how">How it works</a>
-  <a href="#measured">Measured</a>
-  <a href="#install">Install</a>
-  <a href="#tools">Tools</a>
-  <a href="#ci">In CI</a>
-  <a href="#limits">Limits</a>
-  <a href="#godotwright">Godotwright</a>
-  <button class="theme" id="theme" type="button" aria-label="Toggle dark mode">Theme</button>
-  <a class="gh" href="https://github.com/laaielichter/godotwright-gameoptimizer">★ GitHub</a>
+  <div class="links">
+    <a href="#new">New in 0.3</a>
+    <a href="#how">How it works</a>
+    <a href="#measured">Measured</a>
+    <a href="#install">Install</a>
+    <a href="#tools">Tools</a>
+    <a href="#ci">CI</a>
+    <a href="#limits">Limits</a>
+  </div>
+  <button class="theme" id="theme" type="button" aria-label="Switch between light and dark theme">Theme</button>
+  <a class="gh" href="https://github.com/laaielichter/godotwright-gameoptimizer">GitHub</a>
 </div></nav>
 
-<header class="hero" id="top"><div class="wrap">
-  <div class="kicker"><a href="#godotwright" style="color:inherit;text-decoration:none">Godotwright</a> · for Godot 4</div>
-  <h1>Find what slows your Godot game.<br>Fix it. Prove it.</h1>
-  <p class="lead">An MCP server and CLI that lets a coding agent read your project, find what holds the frame rate, memory and load times back, apply the fix and check it with a benchmark and a screenshot comparison. Every change can be undone.</p>
-  <div class="cmd"><code id="cmd1">npx -y github:laaielichter/godotwright-gameoptimizer audit path/to/project</code><button type="button" data-copy="cmd1">Copy</button></div>
-  <div class="ctas">
-    <a class="btn primary" href="#install">Add it to your agent</a>
-    <a class="btn ghost" href="https://github.com/laaielichter/godotwright-gameoptimizer">View on GitHub</a>
+<header class="hero" id="top"><div class="wrap hero-grid">
+  <div>
+    <div class="kicker">
+      <a href="#godotwright">Godotwright</a><span aria-hidden="true">·</span><span>for Godot 4</span>
+      <a class="new" href="#new">New in 0.3.0: budgets and SARIF for CI</a>
+    </div>
+    <h1>Find what slows your Godot game. Fix it. Prove it.</h1>
+    <p class="lead">An MCP server and CLI for coding agents. It reads your project, finds what holds the frame rate, memory and load times back, applies the fix, and checks it with a benchmark and a screenshot comparison. Every change can be undone. In CI, it fails the pull request that breaks a performance budget.</p>
+    <div class="ctas">
+      <a class="btn primary" href="#install">Add it to your agent</a>
+      <a class="btn ghost" href="#try">Try it on the demo world</a>
+      <a class="btn ghost" href="https://github.com/laaielichter/godotwright-gameoptimizer">Source on GitHub</a>
+    </div>
+    <ul class="facts" aria-label="Facts">
+      <li>MIT</li><li>Node 20+</li><li>Zero dependencies</li><li>Godot 4.3+ (built on 4.7.2)</li><li>Claude Code · Codex · Cursor · VS Code · Gemini CLI</li>
+    </ul>
   </div>
-  <div class="facts"><span>MIT</span><span>Node 20+</span><span>Zero dependencies</span><span>Godot 4.3+ (built on 4.7.2)</span><span>Claude Code · Codex · Cursor · VS Code · Gemini CLI</span></div>
+  <div class="term" id="try">
+    <div class="bar"><span>Try it, no Godot needed</span><button class="copy" type="button" data-copy="try-cmds" aria-label="Copy the demo commands">Copy</button></div>
+<pre><span class="c"># a heavy open world to try it on</span>
+<span class="p" aria-hidden="true">$ </span><span class="cmdline">npx -y github:laaielichter/godotwright-gameoptimizer demo ./world</span>
+<span class="c"># what holds it back, and the plan</span>
+<span class="p" aria-hidden="true">$ </span><span class="cmdline">npx -y github:laaielichter/godotwright-gameoptimizer audit ./world</span>
+<span class="c"># where in the world it is slow</span>
+<span class="p" aria-hidden="true">$ </span><span class="cmdline">npx -y github:laaielichter/godotwright-gameoptimizer costmap ./world</span></pre>
+    <span id="try-cmds" hidden>npx -y github:laaielichter/godotwright-gameoptimizer demo ./world
+npx -y github:laaielichter/godotwright-gameoptimizer audit ./world
+npx -y github:laaielichter/godotwright-gameoptimizer costmap ./world</span>
+  </div>
 </div></header>
 
-<main>
+<main id="main">
 <section id="audit"><div class="wrap">
   <h2>One command, a ranked list of problems</h2>
-  <p class="sub">The audit reads scenes, models, textures, audio, import files, project settings, export presets, scripts and shaders. It needs no Godot and took under a second on this 20 000-node demo world. Every finding names its fix, or what to change by hand.</p>
+  <p class="sub">The audit reads scenes, models, textures, audio, import files, project settings, export presets, scripts and shaders. It needs no Godot and took under a second on this demo world of nearly 20 000 nodes. Every finding names its fix, or what to change by hand.</p>
   <div class="figure"><img src="assets/audit.svg" width="1000" height="483" alt="Terminal output of gameoptimizer audit: score 7/100, four high findings such as 16k identical meshes as separate nodes and 260 lights that never fade out, each with a fix command, and a plan."></div>
   <p class="caption">Real output on <code>gameoptimizer demo</code>, trimmed to the headlines. The full report gives evidence per finding.</p>
 </div></section>
 
+<section id="new"><div class="wrap">
+  <h2>New in 0.3.0</h2>
+  <p class="sub">Budgets and SARIF for CI, 50 new rules, a verdict on what bounds each frame, a floating origin and streaming for worlds built from code. It also installs as a Claude Code plugin or a Gemini CLI extension.</p>
+  <div class="grid three">
+    <div class="card"><span class="step">check</span><h3>Budgets and SARIF for CI</h3><p>Budgets in <code>gameoptimizer.json</code>, each judged pass or fail; exit code 1 on a fail. <code>--save-baseline</code> and <code>--new-only</code> let an old project adopt budgets. <code>--sarif</code> puts the findings on the pull request through GitHub code scanning.</p></div>
+    <div class="card"><span class="step">audit</span><h3>50 new rules</h3><p>Scripts that do work every frame, audio imports, materials, screen effects, 2D, physics and navigation, load time, export presets, and rules per target hardware.</p></div>
+    <div class="card"><span class="step">bench · compare</span><h3>What bounds each frame</h3><p>Every frame is split into script, physics, CPU rendering and GPU time. The bench says per station what limits the frame; <code>compare</code> says which part a fix moved.</p></div>
+    <div class="card"><span class="step">fix origin</span><h3>A floating origin</h3><p>GOOrigin moves the world back by whole cells in one physics frame once the camera is more than 2 km from the origin. Bodies keep their velocity, streamers keep what they loaded.</p></div>
+    <div class="card"><span class="step">GOStreamer</span><h3>Streaming for worlds built from code</h3><p>A generator source (<code>register_source</code>) asks your code for a cell's nodes on a worker thread, with the same frame budget, radii and prediction as chunk scenes.</p></div>
+    <div class="card"><span class="step">5 new tools</span><h3>For agents and pull requests</h3><p><code>status</code> gives the next call, <code>history</code> every run against the baseline, <code>report</code> a Markdown page for a pull request, <code>check</code> the budgets, <code>unused</code> the files nothing refers to.</p></div>
+  </div>
+  <p style="margin-top:22px"><a href="https://github.com/laaielichter/godotwright-gameoptimizer/blob/main/CHANGELOG.md">Everything that changed in the CHANGELOG</a></p>
+</div></section>
+
 <section id="how"><div class="wrap">
   <h2>How it works</h2>
-  <p class="sub">The agent works in a loop: read, measure, change one thing, measure again, keep it or undo it. <code>optimizer_status</code> says where the loop stands and the next call.</p>
-  <div class="grid">
+  <p class="sub">The agent works in a loop: read, measure, change one thing, measure again, keep it or undo it. <code>optimizer_status</code> says where the loop stands and what to call next.</p>
+  <div class="grid five">
     <div class="card"><span class="step">1 · audit</span><h3>Read the project</h3><p>Findings with evidence and a plan of fixes in order. No Godot needed.</p></div>
-    <div class="card"><span class="step">2 · bench</span><h3>Measure a baseline</h3><p>Frame times, hitches, draw calls, memory and a screenshot per station, on a route through the predicted hotspots, and what bounds each frame: GPU, CPU rendering, scripts or physics.</p></div>
+    <div class="card"><span class="step">2 · bench</span><h3>Measure a baseline</h3><p>Frame times, hitches, draw calls, memory and a screenshot per station, on a route through the predicted hotspots, and what bounds each frame.</p></div>
     <div class="card"><span class="step">3 · fix</span><h3>Change one thing</h3><p>Settings, textures, audio, lights, visibility ranges, instancing, world streaming, physics interpolation, the shader baker, a floating origin. Dry run first if you like.</p></div>
     <div class="card"><span class="step">4 · compare</span><h3>Keep it or undo it</h3><p>Better, same or worse, whether the picture changed and which part of the frame moved. <code>undo</code> restores every byte.</p></div>
     <div class="card"><span class="step">5 · check</span><h3>Keep it fast</h3><p>Budgets in <code>gameoptimizer.json</code> fail the pull request that breaks them, with the findings as SARIF for code scanning.</p></div>
+  </div>
+</div></section>
+
+<section id="targets"><div class="wrap">
+  <h2>Tuned for the hardware you ship on</h2>
+  <p class="sub">Set <code>target</code> in <code>gameoptimizer.json</code>, or pass it to <code>audit</code>, <code>check</code> and <code>fix settings</code>. The rules and the recommended settings follow it. The default is desktop, which adds no rules of its own.</p>
+  <ul class="chips" aria-label="Targets"><li>desktop</li><li>mobile</li><li>web</li><li>steamdeck</li><li>vr</li></ul>
+  <div class="grid">
+    <div class="card"><h3>Mobile</h3><p>The renderer phones really run, ETC2/ASTC texture import, textures larger than 2048 pixels, and meshes reached by more lights than the renderer applies.</p></div>
+    <div class="card"><h3>Web</h3><p>The web build runs the Compatibility renderer only, and occlusion culling does not exist there. The audit says which effects then do nothing.</p></div>
+    <div class="card"><h3>Steam Deck</h3><p>3D drawn at the full 1280x800 with no upscaler. GOQuality's tiers set scale and upscaler together.</p></div>
+    <div class="card"><h3>VR</h3><p>Temporal anti-aliasing in a headset, the renderer the XR docs recommend, and OpenXR foveation that MSAA turns off on PC.</p></div>
   </div>
 </div></section>
 
@@ -146,7 +274,7 @@ footer { padding: 40px 0 60px; color: var(--muted); font-size: 15px; }
       <li>The same route is flown before and after every fix</li>
     </ul>
   </div>
-  <div class="figure"><img src="assets/costmap.svg" width="686" height="482" alt="Heat map of a 2.4 km demo world in 16 by 16 cells, hot in the town centre, with eight numbered benchmark stations connected by a dashed route. Worst view 4.8 million triangles."></div>
+  <div class="figure"><img src="assets/costmap.svg" width="686" height="482" loading="lazy" alt="Heat map of a 2.4 km demo world in 16 by 16 cells, hot in the town centre, with eight numbered benchmark stations connected by a dashed route. Worst view 4.8 million triangles."></div>
 </div></section>
 
 <section id="measured"><div class="wrap">
@@ -154,39 +282,43 @@ footer { padding: 40px 0 60px; color: var(--muted); font-size: 15px; }
   <p class="sub">Every number here comes from <code>bench</code> and <code>compare</code> on the demo world. The machine is a 4-core container without a GPU: rendering is Mesa's software Vulkan driver (llvmpipe), so milliseconds only compare with each other. Counts and memory are exact.</p>
 
   <h3>Before and after: station 2 of a 900 m world</h3>
-  <p class="sub" style="margin-bottom:16px">The safe steps only (<code>install settings textures lights ranges</code>), 1280x720, Godot 4.7.2, flown on 28 November 2026. Drag the bar.</p>
+  <p class="sub" style="margin-bottom:16px">The safe steps only (<code>install settings textures lights ranges</code>), 1280x720, Godot 4.7.2, flown on 28 November 2026. Drag the bar, or focus it and use the arrow keys.</p>
   <div class="compare">
-    <img src="assets/before.jpg" alt="Before: the ground and the tree crowns shimmer with a moire pattern" width="1280" height="720">
-    <img class="after" src="assets/after.jpg" alt="After: mipmapped textures, the ground and the crowns are smooth" width="1280" height="720">
-    <span class="tag l">Before</span><span class="tag r">After</span>
-    <div class="bar"></div>
-    <input type="range" min="0" max="100" value="50" aria-label="Move the comparison between before and after">
+    <img src="assets/before.jpg" alt="Before: the ground and the tree crowns shimmer with a moire pattern" width="1280" height="720" loading="lazy">
+    <img class="after" src="assets/after.jpg" alt="After: mipmapped textures, the ground and the crowns are smooth" width="1280" height="720" loading="lazy">
+    <span class="lbl l" aria-hidden="true">Before</span><span class="lbl r" aria-hidden="true">After</span>
+    <div class="divider"></div>
+    <input type="range" min="0" max="100" value="50" aria-label="Comparison position: left shows before, right shows after">
   </div>
   <div class="scroll" style="margin:20px 0 12px"><table>
-    <tr><th>Over all 8 stations</th><th class="n">Before</th><th class="n">After</th><th class="n">Change</th></tr>
-    <tr><td>Draw calls (avg)</td><td class="n">133</td><td class="n">111</td><td class="n better">-16%</td></tr>
-    <tr><td>Objects drawn (avg)</td><td class="n">3 804</td><td class="n">3 205</td><td class="n better">-16%</td></tr>
-    <tr><td>Texture memory (max)</td><td class="n">200 MB</td><td class="n">177 MB</td><td class="n better">-11%</td></tr>
-    <tr><td>Video memory (max)</td><td class="n">221 MB</td><td class="n">202 MB</td><td class="n better">-8%</td></tr>
-    <tr><td>Frame time p50 (software renderer)</td><td class="n">629 ms</td><td class="n">672 ms</td><td class="n" style="color:var(--high);font-weight:700">+7%</td></tr>
+    <thead><tr><th scope="col">Over all 8 stations</th><th scope="col" class="n">Before</th><th scope="col" class="n">After</th><th scope="col" class="n">Change</th></tr></thead>
+    <tbody>
+    <tr><th scope="row">Draw calls (avg)</th><td class="n">133</td><td class="n">111</td><td class="n better">-16%</td></tr>
+    <tr><th scope="row">Objects drawn (avg)</th><td class="n">3 804</td><td class="n">3 205</td><td class="n better">-16%</td></tr>
+    <tr><th scope="row">Texture memory (max)</th><td class="n">200 MB</td><td class="n">177 MB</td><td class="n better">-11%</td></tr>
+    <tr><th scope="row">Video memory (max)</th><td class="n">221 MB</td><td class="n">202 MB</td><td class="n better">-8%</td></tr>
+    <tr><th scope="row">Frame time p50 (software renderer)</th><td class="n">629 ms</td><td class="n">672 ms</td><td class="n worse">+7%</td></tr>
+    </tbody>
   </table></div>
   <p class="note" style="margin-bottom:40px"><strong>The tool called this run a regression, and it was right.</strong> On the software renderer the frame time went up. We have not isolated the cause; texture filtering with mipmaps, which a CPU rasterizer pays for in full, is the likely suspect (the 16x anisotropic level the settings step wrote does not apply to the demo's materials, which use the default filter). The picture changed on purpose: mipmaps end the moire on the ground and in the leaves. On a GPU, measure again and keep what wins there.</p>
 
   <h3>The 2.4 km world, 19 371 nodes, flown through headless</h3>
   <div class="scroll"><table>
-    <tr><th></th><th class="n">Before</th><th class="n">After install, settings, textures, lights, ranges, partition</th></tr>
-    <tr><td>Frame time p50 (CPU side)</td><td class="n">8.19 ms</td><td class="n better">1.31 ms</td></tr>
-    <tr><td>Frame time p99</td><td class="n">19.66 ms</td><td class="n better">5.31 ms</td></tr>
-    <tr><td>Hitches during the flight</td><td class="n">66</td><td class="n better">5</td></tr>
-    <tr><td>Nodes in the tree (max)</td><td class="n">19 371</td><td class="n better">7 877</td></tr>
-    <tr><td>Static memory</td><td class="n">91 MB</td><td class="n">85 MB</td></tr>
+    <thead><tr><th scope="col">Metric</th><th scope="col" class="n">Before</th><th scope="col" class="n">After install, settings, textures, lights, ranges, partition</th></tr></thead>
+    <tbody>
+    <tr><th scope="row">Frame time p50 (CPU side)</th><td class="n">8.19 ms</td><td class="n better">1.31 ms</td></tr>
+    <tr><th scope="row">Frame time p99</th><td class="n">19.66 ms</td><td class="n better">5.31 ms</td></tr>
+    <tr><th scope="row">Hitches during the flight</th><td class="n">66</td><td class="n better">5</td></tr>
+    <tr><th scope="row">Nodes in the tree (max)</th><td class="n">19 371</td><td class="n better">7 877</td></tr>
+    <tr><th scope="row">Static memory</th><td class="n">91 MB</td><td class="n">85 MB</td></tr>
+    </tbody>
   </table></div>
   <p class="note" style="margin-top:20px"><strong>Not everything wins.</strong> Merging identical meshes into MultiMeshes removed nodes but cost 13% more frame time on the software renderer, so the comparison flagged it and it was undone. That is why the tool measures, and why <code>instancing</code> is marked optional. Measure on your own target hardware and keep what wins there.</p>
 </div></section>
 
 <section id="solves"><div class="wrap">
   <h2>What Godot 4 leaves to you</h2>
-  <p class="sub">Godot renders beautifully, but a large world runs into the same walls every time.</p>
+  <p class="sub">Godot renders beautifully, but a large world runs into the same walls every time. Each card is a problem the engine leaves to you, and what this tool does about it.</p>
   <div class="grid">
     <div class="card"><h3>No world streaming</h3><p><code>partition</code> cuts a world into chunk scenes; GOStreamer loads them around the camera on a thread, within a per-frame budget.</p></div>
     <div class="card"><h3>No HLOD</h3><p>Every chunk gets a stand-in scene: one MultiMesh per mesh, drawn while the chunk is not loaded, so the skyline stays.</p></div>
@@ -195,43 +327,56 @@ footer { padding: 40px 0 60px; color: var(--muted); font-size: 15px; }
     <div class="card"><h3>No dynamic resolution</h3><p>GOQuality has five tiers (low to cinematic); GOGovernor holds a target frame rate by moving the resolution scale.</p></div>
     <div class="card"><h3>Shader compile stutter</h3><p>GOPrewarm draws every material once behind the loading screen; the probe counts pipeline compilations per frame.</p></div>
     <div class="card"><h3>Lights that never switch off</h3><p><code>lights</code> sets a distance fade from each light's range; optional dual-paraboloid shadows.</p></div>
-    <div class="card"><h3>Worlds built from code</h3><p>The live census runs the game, counts the real tree and names the script that built each node. GOWorldPolicy culls it at run time; a GOStreamer generator source streams the cells your code builds.</p></div>
-    <div class="card"><h3>Far from the origin</h3><p>32-bit positions jitter from about 8 km. <code>origin</code> adds GOOrigin, which moves the world back by whole cells; bodies keep their velocity, streamers what they loaded.</p></div>
-    <div class="card"><h3>GPU or CPU?</h3><p>Every bench splits the frame into script, physics, CPU rendering and GPU time and says per station what bounds it, so you fix the part that limits the frame.</p></div>
-    <div class="card"><h3>Judder on 120 Hz screens</h3><p>The audit finds bodies and cameras moved on physics ticks without interpolation; <code>physics</code> turns it on and caps the catch-up steps.</p></div>
-    <div class="card"><h3>Shaders compiled on first launch</h3><p><code>export</code> turns on the shader baker (Godot 4.5+) and binary scripts in your export presets.</p></div>
-    <div class="card"><h3>Regressions in pull requests</h3><p><code>check</code> fails the CI job when a budget breaks and puts the findings on the pull request as SARIF.</p></div>
+    <div class="card"><h3>Worlds built from code<span class="tag-new">0.3</span></h3><p>The live census runs the game, counts the real tree and names the script that built each node. GOWorldPolicy culls it at run time; a GOStreamer generator source streams the cells your code builds.</p></div>
+    <div class="card"><h3>Far from the origin<span class="tag-new">0.3</span></h3><p>32-bit positions jitter from about 8 km. <code>origin</code> adds GOOrigin, which moves the world back by whole cells; bodies keep their velocity, streamers what they loaded.</p></div>
+    <div class="card"><h3>GPU or CPU?<span class="tag-new">0.3</span></h3><p>Every bench splits the frame into script, physics, CPU rendering and GPU time and says per station what bounds it, so you fix the part that limits the frame.</p></div>
+    <div class="card"><h3>Judder on 120 Hz screens<span class="tag-new">0.3</span></h3><p>The audit finds bodies and cameras moved on physics ticks without interpolation; <code>physics</code> turns it on and caps the catch-up steps.</p></div>
+    <div class="card"><h3>Shaders compiled on first launch<span class="tag-new">0.3</span></h3><p><code>export</code> turns on the shader baker (Godot 4.5+) and binary scripts in your export presets.</p></div>
+    <div class="card"><h3>Regressions in pull requests<span class="tag-new">0.3</span></h3><p><code>check</code> fails the CI job when a budget breaks and puts the findings on the pull request as SARIF.</p></div>
   </div>
 </div></section>
 
 <section id="install"><div class="wrap">
   <h2>Add it to your agent</h2>
-  <p class="sub">The server speaks MCP over stdio. One command, no install step. Measuring needs Godot 4 (pass <code>godot</code> or set <code>GODOT</code>); the audit, the cost map and every fix work without it. A call without a project uses <code>GAMEOPTIMIZER_PROJECT</code>, else the folder the server runs in.</p>
-  <div class="ctas" style="display:flex;flex-wrap:wrap;gap:12px;margin-bottom:20px">
-    <a class="btn primary" style="background:var(--accent);color:#fff" href="cursor://anysphere.cursor-deeplink/mcp/install?name=gameoptimizer&amp;config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImdpdGh1YjpsYWFpZWxpY2h0ZXIvZ29kb3R3cmlnaHQtZ2FtZW9wdGltaXplciIsIm1jcCJdfQ==">Add to Cursor</a>
-    <a class="btn primary" style="background:var(--accent);color:#fff" href="vscode:mcp/install?%7B%22name%22%3A%22gameoptimizer%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22github%3Alaaielichter%2Fgodotwright-gameoptimizer%22%2C%22mcp%22%5D%7D">Install in VS Code</a>
-    <a class="btn" style="border:1px solid var(--line);color:var(--ink)" href="vscode-insiders:mcp/install?%7B%22name%22%3A%22gameoptimizer%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22github%3Alaaielichter%2Fgodotwright-gameoptimizer%22%2C%22mcp%22%5D%7D">VS Code Insiders</a>
+  <p class="sub">The server speaks MCP over stdio. One command, no install step. Measuring needs Godot 4.3 or newer (pass <code>godot</code> or set <code>GODOT</code>); the audit, the cost map and every fix work without it. A call without a project uses <code>GAMEOPTIMIZER_PROJECT</code>, else the folder the server runs in.</p>
+  <div class="ctas" style="margin:0 0 22px">
+    <a class="btn primary" href="cursor://anysphere.cursor-deeplink/mcp/install?name=gameoptimizer&amp;config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImdpdGh1YjpsYWFpZWxpY2h0ZXIvZ29kb3R3cmlnaHQtZ2FtZW9wdGltaXplciIsIm1jcCJdfQ==">Add to Cursor</a>
+    <a class="btn primary" href="vscode:mcp/install?%7B%22name%22%3A%22gameoptimizer%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22github%3Alaaielichter%2Fgodotwright-gameoptimizer%22%2C%22mcp%22%5D%7D">Install in VS Code</a>
+    <a class="btn ghost" href="vscode-insiders:mcp/install?%7B%22name%22%3A%22gameoptimizer%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22github%3Alaaielichter%2Fgodotwright-gameoptimizer%22%2C%22mcp%22%5D%7D">VS Code Insiders</a>
   </div>
-  <div class="tabs" role="tablist">
-    <button type="button" role="tab" aria-selected="true" data-tab="t-claude">Claude Code</button>
-    <button type="button" role="tab" aria-selected="false" data-tab="t-gemini">Gemini CLI</button>
-    <button type="button" role="tab" aria-selected="false" data-tab="t-codex">Codex</button>
-    <button type="button" role="tab" aria-selected="false" data-tab="t-json">Windsurf, Cline, other clients</button>
-    <button type="button" role="tab" aria-selected="false" data-tab="t-cli">CLI only</button>
+  <div class="tabs" role="tablist" aria-label="Install instructions per client">
+    <button type="button" role="tab" id="tab-claude" aria-controls="t-claude" aria-selected="true">Claude Code</button>
+    <button type="button" role="tab" id="tab-gemini" aria-controls="t-gemini" aria-selected="false" tabindex="-1">Gemini CLI</button>
+    <button type="button" role="tab" id="tab-codex" aria-controls="t-codex" aria-selected="false" tabindex="-1">Codex</button>
+    <button type="button" role="tab" id="tab-vscode" aria-controls="t-vscode" aria-selected="false" tabindex="-1">VS Code terminal</button>
+    <button type="button" role="tab" id="tab-json" aria-controls="t-json" aria-selected="false" tabindex="-1">Windsurf, Cline, others</button>
+    <button type="button" role="tab" id="tab-cli" aria-controls="t-cli" aria-selected="false" tabindex="-1">CLI only</button>
   </div>
-  <pre class="code" id="t-claude"># the plugin: the server, four skills, a subagent and /gameoptimizer:perf-check
+  <div role="tabpanel" id="t-claude" aria-labelledby="tab-claude" tabindex="0">
+    <pre class="code"># the plugin: the server, four skills, a subagent and /gameoptimizer:perf-check
 /plugin marketplace add laaielichter/godotwright-gameoptimizer
 /plugin install gameoptimizer@godotwright-gameoptimizer
 
 # or the server alone
 claude mcp add gameoptimizer -- npx -y github:laaielichter/godotwright-gameoptimizer mcp</pre>
-  <pre class="code" id="t-gemini" hidden>gemini extensions install https://github.com/laaielichter/godotwright-gameoptimizer
+    <p class="panel-note">The plugin asks for the Godot project folder and the Godot 4 binary; both are optional. Its skills: <code>/gameoptimizer:optimize</code> (the measured loop), <code>/gameoptimizer:stutter</code> (hitches and loading), <code>/gameoptimizer:vram</code> (memory and export size) and <code>/gameoptimizer:ci</code> (budgets and SARIF), plus the <code>game-optimizer</code> subagent. <a href="https://github.com/laaielichter/godotwright-gameoptimizer/blob/main/plugins/gameoptimizer/README.md">The plugin's README</a>.</p>
+  </div>
+  <div role="tabpanel" id="t-gemini" aria-labelledby="tab-gemini" tabindex="0" hidden>
+    <pre class="code">gemini extensions install https://github.com/laaielichter/godotwright-gameoptimizer
 gemini extensions config godotwright-gameoptimizer GODOT   # optional: the Godot 4 binary, for measuring</pre>
-  <pre class="code" id="t-codex" hidden># ~/.codex/config.toml
+    <p class="panel-note">The extension brings the server, <code>GEMINI.md</code> and settings for the Godot binary (<code>GODOT</code>) and the project (<code>GAMEOPTIMIZER_PROJECT</code>).</p>
+  </div>
+  <div role="tabpanel" id="t-codex" aria-labelledby="tab-codex" tabindex="0" hidden>
+    <pre class="code"># ~/.codex/config.toml
 [mcp_servers.gameoptimizer]
 command = "npx"
 args = ["-y", "github:laaielichter/godotwright-gameoptimizer", "mcp"]</pre>
-  <pre class="code" id="t-json" hidden>{
+  </div>
+  <div role="tabpanel" id="t-vscode" aria-labelledby="tab-vscode" tabindex="0" hidden>
+    <pre class="code">code --add-mcp '{"name":"gameoptimizer","type":"stdio","command":"npx","args":["-y","github:laaielichter/godotwright-gameoptimizer","mcp"]}'</pre>
+  </div>
+  <div role="tabpanel" id="t-json" aria-labelledby="tab-json" tabindex="0" hidden>
+    <pre class="code">{
   "mcpServers": {
     "gameoptimizer": {
       "command": "npx",
@@ -239,10 +384,82 @@ args = ["-y", "github:laaielichter/godotwright-gameoptimizer", "mcp"]</pre>
     }
   }
 }</pre>
-  <pre class="code" id="t-cli" hidden>npx -y github:laaielichter/godotwright-gameoptimizer demo ./world     # a heavy open world to try it on
+  </div>
+  <div role="tabpanel" id="t-cli" aria-labelledby="tab-cli" tabindex="0" hidden>
+    <pre class="code">npx -y github:laaielichter/godotwright-gameoptimizer demo ./world     # a heavy open world to try it on
 npx -y github:laaielichter/godotwright-gameoptimizer audit ./world
 npx -y github:laaielichter/godotwright-gameoptimizer fix ranges ./world --scene world/world.tscn --dry-run</pre>
-  <p class="caption">On Windows, if <code>npx</code> does not start from the client: <code>"command": "cmd", "args": ["/c", "npx", "-y", ...]</code>.</p>
+    <p class="panel-note">Every tool is a CLI command with <code>--json</code>. <a href="https://github.com/laaielichter/godotwright-gameoptimizer/blob/main/AGENTS.md">AGENTS.md</a> and <a href="https://github.com/laaielichter/godotwright-gameoptimizer/blob/main/llms.txt">llms.txt</a> describe the loop for agents without MCP.</p>
+  </div>
+  <p class="caption">On Windows, if <code>npx</code> does not start from the client: <code>"command": "cmd", "args": ["/c", "npx", "-y", ...]</code>. Over MCP the server also offers resources and five prompts: <code>optimize</code>, <code>fix-stutter</code>, <code>reduce-vram</code>, <code>optimize-for-mobile</code>, <code>ci-budget</code>.</p>
+</div></section>
+
+<section id="tools"><div class="wrap">
+  <h2>16 tools</h2>
+  <p class="sub">Every tool is both an MCP tool and a CLI command with <code>--json</code>. Run <code>gameoptimizer tools</code> for their input schemas.</p>
+  <div class="scroll"><table>
+    <thead><tr><th scope="col">Tool</th><th scope="col">CLI</th><th scope="col">What it does</th></tr></thead>
+    <tbody>
+    <tr><th scope="rowgroup" colspan="3" style="background:var(--chip);font-weight:700">Read the project (no Godot needed)</th></tr>
+    <tr><td><code>optimizer_audit</code></td><td><code>audit</code></td><td>Findings with evidence and the plan, for desktop, mobile, web, Steam Deck or VR.</td></tr>
+    <tr><td><code>optimizer_costmap</code></td><td><code>costmap</code></td><td>Predicted cost per world cell, hotspots, a benchmark route.</td></tr>
+    <tr><td><code>optimizer_textures</code></td><td><code>textures</code></td><td>GPU memory per texture, largest first.</td></tr>
+    <tr><td><code>optimizer_unused</code><span class="tag-new">0.3</span></td><td><code>unused</code></td><td>Files nothing refers to, by folder and size. Read-only.</td></tr>
+    <tr><td><code>optimizer_explain</code></td><td><code>explain</code></td><td>Why a finding costs performance and how the fix works.</td></tr>
+    </tbody>
+    <tbody>
+    <tr><th scope="rowgroup" colspan="3" style="background:var(--chip);font-weight:700">Change it</th></tr>
+    <tr><td><code>optimizer_fix</code></td><td><code>fix &lt;name&gt;</code></td><td><code>install</code>, <code>policy</code>, <code>settings</code>, <code>textures</code>, <code>physics</code>, <code>export</code>, <code>origin</code>, <code>audio</code>, <code>lods</code>, <code>lights</code>, <code>ranges</code>, <code>instancing</code>, <code>partition</code>.</td></tr>
+    <tr><td><code>optimizer_undo</code></td><td><code>undo</code></td><td>Takes a fix back; restores every byte. Refuses to overwrite files edited since, unless forced.</td></tr>
+    <tr><td><code>optimizer_demo</code></td><td><code>demo</code></td><td>Writes the heavy open-world demo project.</td></tr>
+    </tbody>
+    <tbody>
+    <tr><th scope="rowgroup" colspan="3" style="background:var(--chip);font-weight:700">Measure it (Godot 4.3+)</th></tr>
+    <tr><td><code>optimizer_bench</code></td><td><code>bench</code></td><td>Percentiles, hitches with cause, monitors, draw calls per pass, screenshots, what bounds the frame.</td></tr>
+    <tr><td><code>optimizer_compare</code></td><td><code>compare</code></td><td>Per metric, per station, per screenshot, and which part of the frame moved. Exit code 1 on a regression.</td></tr>
+    <tr><td><code>optimizer_census</code></td><td><code>census</code></td><td>Runs a scene (or a <code>.pck</code>), counts the live tree, names the script that built it.</td></tr>
+    <tr><td><code>optimizer_import</code></td><td><code>import</code></td><td>Godot's import, also on machines without a GPU.</td></tr>
+    </tbody>
+    <tbody>
+    <tr><th scope="rowgroup" colspan="3" style="background:var(--chip);font-weight:700">Agents and pull requests</th></tr>
+    <tr><td><code>optimizer_status</code><span class="tag-new">0.3</span></td><td><code>status</code></td><td>Where the loop stands, and the next call, ready to make.</td></tr>
+    <tr><td><code>optimizer_history</code><span class="tag-new">0.3</span></td><td><code>history</code></td><td>Every benchmark run, oldest first, against the baseline.</td></tr>
+    <tr><td><code>optimizer_check</code><span class="tag-new">0.3</span></td><td><code>check</code></td><td>Budgets for CI, a findings baseline, SARIF. Exit code 1 on a fail.</td></tr>
+    <tr><td><code>optimizer_report</code><span class="tag-new">0.3</span></td><td><code>report</code></td><td>One Markdown page for a pull request; <code>--write</code> saves it.</td></tr>
+    </tbody>
+  </table></div>
+</div></section>
+
+<section id="ci"><div class="wrap">
+  <h2>In CI</h2>
+  <p class="sub">Budgets live in <code>gameoptimizer.json</code> next to <code>project.godot</code>. Static budgets need no Godot; measured ones read the last benchmark and are skipped without one, never passed (<code>--require-measured</code> makes them fail). A mistake in the file is an error, exit code 2, never a silent default.</p>
+  <div class="stack">
+    <div>
+      <h3 style="margin-top:0">gameoptimizer.json</h3>
+      <pre class="code">{
+  "$schema": "https://raw.githubusercontent.com/laaielichter/godotwright-gameoptimizer/main/gameoptimizer.schema.json",
+  "target": "desktop",
+  "ignore": [{ "id": "world/no-occluders", "reason": "indoor levels only" }],
+  "budgets": { "score_min": 60, "high_max": 0, "texture_vram_mb_max": 1500, "frame_ms_p99_max": 20 }
+}</pre>
+    </div>
+    <div>
+      <h3>The workflow step</h3>
+      <pre class="code"># .github/workflows/performance.yml,
+# after checkout and setup-node
+- run: npx -y github:laaielichter/godotwright-gameoptimizer check . --new-only --sarif gameoptimizer.sarif
+- uses: github/codeql-action/upload-sarif@v4
+  if: always()
+  with:
+    sarif_file: gameoptimizer.sarif</pre>
+    </div>
+  </div>
+  <ul class="clean" style="margin-top:22px">
+    <li><code>check --save-baseline</code> writes <code>gameoptimizer.baseline.json</code> to commit; <code>--new-only</code> then fails only on new findings. Drop <code>--new-only</code> until a baseline is committed.</li>
+    <li><code>--sarif</code> writes SARIF 2.1.0 with paths from the git repository root, so a Godot project in a subfolder works. The upload step needs <code>security-events: write</code>.</li>
+    <li>Exit code 0: every budget passed. 1: a budget failed. 2: an error in the input or in <code>gameoptimizer.json</code>.</li>
+  </ul>
+  <p style="margin-top:18px"><a href="https://github.com/laaielichter/godotwright-gameoptimizer#in-ci">The whole workflow and every budget in the README</a></p>
 </div></section>
 
 <section id="godotwright"><div class="wrap two">
@@ -250,56 +467,14 @@ npx -y github:laaielichter/godotwright-gameoptimizer fix ranges ./world --scene 
     <h2>Use it with Godotwright</h2>
     <p class="sub"><a href="https://github.com/laaielichter/Godotwright"><strong>Godotwright</strong></a> is the coding toolkit for Godot agents: the real Godot 4.7 API offline, a scored review of every script that catches Godot 3 habits, scenes that merge in git, and <code>bisect</code> to find the commit that broke it.</p>
     <p class="sub">Godotwright makes sure what the agent writes is right. The Game Optimizer makes sure it runs well. Both are MCP servers, so one agent uses both: review until the scripts are clean, then audit, measure, fix and compare.</p>
-    <div class="ctas" style="display:flex;flex-wrap:wrap;gap:12px">
-      <a class="btn primary" style="background:var(--accent);color:#fff" href="https://laaielichter.github.io/Godotwright/">Godotwright website</a>
-      <a class="btn" style="border:1px solid var(--line);color:var(--ink)" href="https://github.com/laaielichter/Godotwright">Godotwright on GitHub</a>
+    <div class="ctas">
+      <a class="btn primary" href="https://laaielichter.github.io/Godotwright/">Godotwright website</a>
+      <a class="btn ghost" href="https://github.com/laaielichter/Godotwright">Godotwright on GitHub</a>
     </div>
   </div>
   <pre class="code" style="white-space:pre-wrap;word-break:break-all">claude mcp add godotwright -- npx -y godotwright mcp
 
 claude mcp add gameoptimizer -- npx -y github:laaielichter/godotwright-gameoptimizer mcp</pre>
-</div></section>
-
-<section id="tools"><div class="wrap">
-  <h2>Tools</h2>
-  <p class="sub">Every tool is both an MCP tool and a CLI command with <code>--json</code>.</p>
-  <div class="scroll"><table>
-    <tr><th>Tool</th><th>CLI</th><th>What it does</th></tr>
-    <tr><td><code>optimizer_status</code></td><td><code>status</code></td><td>Where the loop stands, and the next call.</td></tr>
-    <tr><td><code>optimizer_audit</code></td><td><code>audit</code></td><td>Findings with evidence and the plan, for desktop, mobile, web, Steam Deck or VR.</td></tr>
-    <tr><td><code>optimizer_costmap</code></td><td><code>costmap</code></td><td>Predicted cost per world cell, hotspots, a benchmark route.</td></tr>
-    <tr><td><code>optimizer_census</code></td><td><code>census</code></td><td>Runs a scene (or a <code>.pck</code>), counts the live tree, names the script that built it.</td></tr>
-    <tr><td><code>optimizer_textures</code></td><td><code>textures</code></td><td>GPU memory per texture, largest first.</td></tr>
-    <tr><td><code>optimizer_unused</code></td><td><code>unused</code></td><td>Files nothing refers to, by folder and size. Read-only.</td></tr>
-    <tr><td><code>optimizer_fix</code></td><td><code>fix &lt;name&gt;</code></td><td><code>install</code>, <code>policy</code>, <code>settings</code>, <code>physics</code>, <code>export</code>, <code>textures</code>, <code>audio</code>, <code>lods</code>, <code>lights</code>, <code>ranges</code>, <code>instancing</code>, <code>partition</code>, <code>origin</code>.</td></tr>
-    <tr><td><code>optimizer_undo</code></td><td><code>undo</code></td><td>Takes a fix back; restores every byte. Refuses to overwrite files edited since, unless forced.</td></tr>
-    <tr><td><code>optimizer_bench</code></td><td><code>bench</code></td><td>Percentiles, hitches with cause, monitors, draw calls per pass, screenshots, what bounds the frame.</td></tr>
-    <tr><td><code>optimizer_compare</code></td><td><code>compare</code></td><td>Per metric, per station, per screenshot, and which part of the frame moved. Exit code 1 on a regression.</td></tr>
-    <tr><td><code>optimizer_history</code></td><td><code>history</code></td><td>Every benchmark run against the baseline.</td></tr>
-    <tr><td><code>optimizer_check</code></td><td><code>check</code></td><td>Budgets for CI, a findings baseline, SARIF. Exit code 1 on a fail.</td></tr>
-    <tr><td><code>optimizer_report</code></td><td><code>report</code></td><td>A Markdown report for a pull request.</td></tr>
-    <tr><td><code>optimizer_import</code></td><td><code>import</code></td><td>Godot's import, also on machines without a GPU.</td></tr>
-    <tr><td><code>optimizer_explain</code></td><td><code>explain</code></td><td>Why a finding costs performance and how the fix works.</td></tr>
-    <tr><td><code>optimizer_demo</code></td><td><code>demo</code></td><td>Writes the heavy open-world demo project.</td></tr>
-  </table></div>
-</div></section>
-
-<section id="ci"><div class="wrap">
-  <h2>In CI</h2>
-  <p class="sub">Budgets live in <code>gameoptimizer.json</code> next to <code>project.godot</code>. Static budgets need no Godot; measured ones read the last benchmark and are skipped without one, never passed. <code>check --save-baseline</code> writes <code>gameoptimizer.baseline.json</code> to commit, so <code>--new-only</code> fails only on new findings.</p>
-  <pre class="code">{
-  "$schema": "https://raw.githubusercontent.com/laaielichter/godotwright-gameoptimizer/main/gameoptimizer.schema.json",
-  "target": "desktop",
-  "ignore": [{ "id": "world/no-occluders", "reason": "indoor levels only" }],
-  "budgets": { "score_min": 60, "high_max": 0, "texture_vram_mb_max": 1500, "frame_ms_p99_max": 20 }
-}</pre>
-  <pre class="code" style="margin-top:12px"># .github/workflows/performance.yml, after checkout and setup-node
-- run: npx -y github:laaielichter/godotwright-gameoptimizer check . --new-only --sarif gameoptimizer.sarif
-- uses: github/codeql-action/upload-sarif@v4
-  if: always()
-  with:
-    sarif_file: gameoptimizer.sarif</pre>
-  <p style="margin-top:18px"><a href="https://github.com/laaielichter/godotwright-gameoptimizer#in-ci">The whole setup in the README</a></p>
 </div></section>
 
 <section id="limits"><div class="wrap">
@@ -313,13 +488,23 @@ claude mcp add gameoptimizer -- npx -y github:laaielichter/godotwright-gameoptim
   </ul>
   <p style="margin-top:18px"><a href="https://github.com/laaielichter/godotwright-gameoptimizer#limits">All limits in the README</a></p>
 </div></section>
+
+<section id="start" class="final"><div class="wrap">
+  <h2>Make your Godot game faster, and know it is</h2>
+  <p class="sub">Add the server to your agent and ask it to optimize your project. Or run the audit yourself first: it needs no Godot and changes nothing.</p>
+  <div class="ctas">
+    <a class="btn primary" href="#install">Add it to your agent</a>
+    <a class="btn ghost" href="#try">Try the demo commands</a>
+    <a class="btn ghost" href="https://github.com/laaielichter/godotwright-gameoptimizer/issues">Report an issue or idea</a>
+  </div>
+</div></section>
 </main>
 
 <footer><div class="wrap">
-  Made by <a href="https://github.com/laaielichter">laaielichter</a>. MIT licensed.
-  Part of the Godotwright family: <a href="https://laaielichter.github.io/Godotwright/">Godotwright</a>, the coding toolkit for Godot agents.
-  · <a href="https://github.com/laaielichter/godotwright-gameoptimizer/issues">Issues</a>
+  <p>Made by <a href="https://github.com/laaielichter">laaielichter</a>. MIT licensed. Part of the Godotwright family: <a href="https://laaielichter.github.io/Godotwright/">Godotwright</a>, the coding toolkit for Godot agents.</p>
+  <p><a href="https://github.com/laaielichter/godotwright-gameoptimizer/issues">Issues</a>
   · <a href="https://github.com/laaielichter/godotwright-gameoptimizer/blob/main/CONTRIBUTING.md">Contributing</a>
+  · <a href="https://github.com/laaielichter/godotwright-gameoptimizer/blob/main/CHANGELOG.md">Changelog and contributor credits</a></p>
 </div></footer>
 
 <script>
@@ -328,16 +513,29 @@ document.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("clic
   try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Select it"; }
   setTimeout(() => (b.textContent = "Copy"), 1500);
 }));
-document.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => {
-  document.querySelectorAll("[data-tab]").forEach((o) => {
-    o.setAttribute("aria-selected", String(o === b));
-    document.getElementById(o.dataset.tab).hidden = o !== b;
+const tabs = [...document.querySelectorAll('[role="tab"]')];
+function selectTab(t, focus) {
+  tabs.forEach((o) => {
+    const on = o === t;
+    o.setAttribute("aria-selected", String(on));
+    o.tabIndex = on ? 0 : -1;
+    document.getElementById(o.getAttribute("aria-controls")).hidden = !on;
   });
-}));
+  if (focus) t.focus();
+}
+tabs.forEach((t, i) => {
+  t.addEventListener("click", () => selectTab(t));
+  t.addEventListener("keydown", (e) => {
+    const k = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (k) { e.preventDefault(); selectTab(tabs[(i + k + tabs.length) % tabs.length], true); }
+    else if (e.key === "Home") { e.preventDefault(); selectTab(tabs[0], true); }
+    else if (e.key === "End") { e.preventDefault(); selectTab(tabs[tabs.length - 1], true); }
+  });
+});
 document.querySelectorAll(".compare input").forEach((r) => r.addEventListener("input", () => {
   const c = r.closest(".compare");
   c.querySelector(".after").style.clipPath = `inset(0 0 0 ${r.value}%)`;
-  c.querySelector(".bar").style.left = r.value + "%";
+  c.querySelector(".divider").style.left = r.value + "%";
 }));
 const root = document.documentElement;
 try { const t = localStorage.getItem("theme"); if (t) root.dataset.theme = t; } catch {}
