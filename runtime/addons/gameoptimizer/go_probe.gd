@@ -10,10 +10,32 @@ extends Node
 ##   --go-shots=<dir>          save station_000.png ... (stations mode)
 ##   --go-tier=<name>          GOQuality.apply_tier(name) first
 ##   --go-wait-settled=1       wait (at most 30 s) until every GOStreamer is settled before measuring
+##
+## Where the time of a frame goes, measured per frame (the report's `timing`, per station and for the run):
+##   script_ms      from SceneTree.process_frame to the probe (every _process, it runs last), plus what runs after
+##                  it until RenderingServer.frame_pre_draw (timers, tweens, deferred calls)
+##   physics_ms     in a frame with a physics step: from the end of the last draw (headless: the first
+##                  SceneTree.physics_frame) to SceneTree.process_frame. That holds the physics server's sync and
+##                  callbacks (_integrate_forces, body and area signals), every _physics_process, navigation and the
+##                  physics step, and the little the engine does between frames (audio and navigation sync)
+##   render_cpu_ms  RenderingServer.get_frame_setup_time_cpu() plus viewport_get_measured_render_time_cpu() of the
+##                  root and of the SubViewports that update every frame
+##   gpu_ms         viewport_get_measured_render_time_gpu() of the same viewports
+##   draw_ms        frame_pre_draw to frame_post_draw: render_cpu_ms plus waiting for the GPU and the display
+##   probe_ms       the probe's own work
+## Performance.TIME_PROCESS and TIME_PHYSICS_PROCESS (the report's process_ms and physics_ms) are the slowest
+## frame of the last second, and TIME_PROCESS includes rendering (main/main.cpp), so they cannot split a frame.
+## The draw calls, objects and primitives of every pass (visible, shadow, canvas) come from viewport_get_render_info.
 
 const SETTLE_TIMEOUT_USEC := 30_000_000
 const STATION_SETTLE_TIMEOUT_USEC := 10_000_000
 const STATION_SETTLE_FRAMES := 8
+const TIMING_KEYS := ["script_ms", "physics_ms", "render_cpu_ms", "gpu_ms", "draw_ms", "probe_ms"]
+const PASS_NAMES := ["visible", "shadow", "canvas"]
+const PASS_INFOS := ["objects", "primitives", "draw_calls"]
+# Every measured viewport takes two of the 256 timestamp queries a frame has (max_timestamp_query_elements).
+const MAX_MEASURED_SUBVIEWPORTS := 16
+const VIEWPORT_RESCAN_FRAMES := 60
 
 enum Phase { IDLE, WAIT_SCENE, WARMUP, MEASURE, STATION_SETTLE, STATION_SAMPLE, STATION_SHOT, DONE }
 
@@ -52,6 +74,25 @@ var _compile_infos: PackedInt32Array = PackedInt32Array()
 var _last_compiles: int = 0
 var _warnings: PackedStringArray = PackedStringArray()
 
+# Frame timing. Arrays, not packed arrays, so the dictionaries hold them by reference on every Godot 4 version.
+var _timing: Dictionary = {} # key of TIMING_KEYS -> Array of ms per measured frame
+var _station_timing: Dictionary = {}
+var _pass_monitors: Dictionary = {} # "visible.draw_calls" -> {sum, max, n}
+var _station_passes: Dictionary = {} # "visible.draw_calls" -> sum over the station's frames
+var _viewports: Array = [] # the root and the SubViewports that update every frame, with measuring on
+var _viewports_not_measured: int = 0
+var _physics_start_usec: int = 0
+var _process_start_usec: int = 0
+var _probe_end_usec: int = 0
+var _draw_start_usec: int = 0
+var _draw_end_usec: int = 0
+var _frame_physics_ms: float = 0.0
+var _tail_ms: float = 0.0
+var _draw_ms: float = 0.0
+var _probe_ms: float = 0.0
+var _parts: Dictionary = {} # this frame's parts, filled at the start of _process
+var _passes: Dictionary = {} # this frame's passes, filled by _record
+
 
 func _ready() -> void:
 	set_process(false)
@@ -78,7 +119,16 @@ func _ready() -> void:
 	if DisplayServer.get_name() != "headless":
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
 	Engine.max_fps = 0
+	# Low-processor mode sleeps between frames (OS::add_frame_delay); that sleep is no part of the game's cost.
+	OS.low_processor_usage_mode = false
 	_hold_uncapped()
+	for key: String in TIMING_KEYS:
+		_timing[key] = []
+		_station_timing[key] = []
+	get_tree().physics_frame.connect(_on_physics_frame)
+	get_tree().process_frame.connect(_on_process_frame)
+	RenderingServer.frame_pre_draw.connect(_on_pre_draw)
+	RenderingServer.frame_post_draw.connect(_on_post_draw)
 	for constant: String in ["RENDERING_INFO_PIPELINE_COMPILATIONS_CANVAS", "RENDERING_INFO_PIPELINE_COMPILATIONS_MESH",
 			"RENDERING_INFO_PIPELINE_COMPILATIONS_SURFACE", "RENDERING_INFO_PIPELINE_COMPILATIONS_DRAW",
 			"RENDERING_INFO_PIPELINE_COMPILATIONS_SPECIALIZATION"]:
@@ -121,6 +171,133 @@ static func _detect_rendering_method(ask_engine: bool = true) -> String:
 	if method != "gl_compatibility" and DisplayServer.get_name() != "headless" and RenderingServer.get_rendering_device() == null:
 		method = "gl_compatibility"
 	return method
+
+
+## What paces or limits the frame besides the game: the display, the fps cap, the renderer and its thread. The
+## engine keeps --fixed-fps and --render-thread to itself (OS.get_cmdline_args() leaves out what it processed), so
+## the thread is asked of the RenderingServer: from the main thread is_on_render_thread() is false only when
+## rendering has a thread of its own (rendering_server_default.h).
+func _display_info() -> Dictionary:
+	var headless := DisplayServer.get_name() == "headless"
+	return {
+		"server": DisplayServer.get_name(),
+		"headless": headless,
+		"refresh_hz": -1.0 if headless else snappedf(DisplayServer.screen_get_refresh_rate(), 0.01),
+		"vsync_mode": -1 if headless else int(DisplayServer.window_get_vsync_mode()),
+		"max_fps": Engine.max_fps,
+		"low_processor_mode": OS.low_processor_usage_mode,
+		"render_thread_separate": not RenderingServer.is_on_render_thread(),
+		"adapter_type": int(RenderingServer.get_video_adapter_type()),
+	}
+
+
+func _on_physics_frame() -> void:
+	if _physics_start_usec == 0:
+		# The physics server syncs and calls back (main/main.cpp, flush_queries) before the first physics_frame: the
+		# end of the last draw is the nearest mark before that, when there was a draw after the probe last ran.
+		_physics_start_usec = _draw_end_usec if _draw_end_usec > _probe_end_usec and _probe_end_usec > 0 else Time.get_ticks_usec()
+
+
+func _on_process_frame() -> void:
+	_process_start_usec = Time.get_ticks_usec()
+	_frame_physics_ms = 0.0 if _physics_start_usec == 0 else float(_process_start_usec - _physics_start_usec) / 1000.0
+	_physics_start_usec = 0
+
+
+func _on_pre_draw() -> void:
+	_draw_start_usec = Time.get_ticks_usec()
+	if _probe_end_usec > 0:
+		_tail_ms = float(_draw_start_usec - _probe_end_usec) / 1000.0
+
+
+func _on_post_draw() -> void:
+	if _draw_start_usec > 0:
+		_draw_end_usec = Time.get_ticks_usec()
+		_draw_ms = float(_draw_end_usec - _draw_start_usec) / 1000.0
+		_draw_start_usec = 0
+
+
+## The CPU parts of the frame that just ended, from the marks the signals set. What the probe measured last frame
+## (its own work, the end of the process step, the draw) belongs to this frame, which started with it.
+func _take_parts(now: int) -> void:
+	var script_ms := 0.0
+	if _process_start_usec > 0:
+		script_ms = maxf(float(now - _process_start_usec) / 1000.0, 0.0) + _tail_ms
+	_parts = {"script_ms": script_ms, "physics_ms": _frame_physics_ms, "draw_ms": _draw_ms, "probe_ms": _probe_ms}
+	_tail_ms = 0.0
+	_draw_ms = 0.0
+	_frame_physics_ms = 0.0
+	_process_start_usec = 0
+
+
+func _measure_viewport(viewport: Viewport) -> void:
+	RenderingServer.viewport_set_measure_render_time(viewport.get_viewport_rid(), true)
+	_viewports.append(viewport)
+
+
+func _live(entry: Variant) -> bool:
+	return is_instance_valid(entry) and (entry as Viewport).is_inside_tree()
+
+
+## Turns render time measuring on for the root and for the SubViewports that draw every frame (UPDATE_ALWAYS), and
+## drops the ones that left the tree. A viewport drawn only now and then would keep its last numbers, so it is left
+## out. Nothing in headless: nothing is drawn there.
+func _refresh_viewports() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var keep: Array = []
+	for entry: Variant in _viewports:
+		if _live(entry):
+			keep.append(entry)
+	_viewports = keep
+	var root := get_tree().root
+	if not _viewports.has(root):
+		_measure_viewport(root)
+	var drawn := 0
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var node: Node = stack.pop_back()
+		if node is SubViewport and (node as SubViewport).render_target_update_mode == SubViewport.UPDATE_ALWAYS:
+			drawn += 1
+			if not _viewports.has(node) and _viewports.size() <= MAX_MEASURED_SUBVIEWPORTS:
+				_measure_viewport(node as SubViewport)
+		stack.append_array(node.get_children())
+	_viewports_not_measured = maxi(drawn - (_viewports.size() - 1), _viewports_not_measured)
+
+
+func _stop_measuring() -> void:
+	for entry: Variant in _viewports:
+		if is_instance_valid(entry):
+			RenderingServer.viewport_set_measure_render_time((entry as Viewport).get_viewport_rid(), false)
+	_viewports.clear()
+	if get_tree().physics_frame.is_connected(_on_physics_frame):
+		get_tree().physics_frame.disconnect(_on_physics_frame)
+	if get_tree().process_frame.is_connected(_on_process_frame):
+		get_tree().process_frame.disconnect(_on_process_frame)
+	if RenderingServer.frame_pre_draw.is_connected(_on_pre_draw):
+		RenderingServer.frame_pre_draw.disconnect(_on_pre_draw)
+	if RenderingServer.frame_post_draw.is_connected(_on_post_draw):
+		RenderingServer.frame_post_draw.disconnect(_on_post_draw)
+
+
+## Draw calls, objects and primitives of the last frame per pass, summed over the measured viewports.
+func _sample_passes() -> Dictionary:
+	var types: Array[int] = [RenderingServer.VIEWPORT_RENDER_INFO_TYPE_VISIBLE, RenderingServer.VIEWPORT_RENDER_INFO_TYPE_SHADOW,
+			RenderingServer.VIEWPORT_RENDER_INFO_TYPE_CANVAS]
+	var infos: Array[int] = [RenderingServer.VIEWPORT_RENDER_INFO_OBJECTS_IN_FRAME, RenderingServer.VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME,
+			RenderingServer.VIEWPORT_RENDER_INFO_DRAW_CALLS_IN_FRAME]
+	var out := {}
+	for t: int in types.size():
+		for i: int in infos.size():
+			var total := 0
+			for entry: Variant in _viewports:
+				if _live(entry):
+					total += RenderingServer.viewport_get_render_info((entry as Viewport).get_viewport_rid(),
+							types[t] as RenderingServer.ViewportRenderInfoType, infos[i] as RenderingServer.ViewportRenderInfo)
+			var key := "%s.%s" % [PASS_NAMES[t], PASS_INFOS[i]]
+			out[key] = total
+			_accumulate(_pass_monitors, key, float(total))
+	return out
 
 
 func _load_route(path: String) -> void:
@@ -242,9 +419,13 @@ func _sample_monitors() -> void:
 
 
 func _monitor(key: String, value: float) -> void:
-	var entry: Variant = _monitors.get(key)
+	_accumulate(_monitors, key, value)
+
+
+func _accumulate(target: Dictionary, key: String, value: float) -> void:
+	var entry: Variant = target.get(key)
 	if entry == null:
-		_monitors[key] = {"sum": value, "max": value, "n": 1}
+		target[key] = {"sum": value, "max": value, "n": 1}
 		return
 	var stats: Dictionary = entry
 	stats["sum"] = float(stats["sum"]) + value
@@ -252,10 +433,33 @@ func _monitor(key: String, value: float) -> void:
 	stats["n"] = int(stats["n"]) + 1
 
 
+## The render parts of the frame: the GPU timestamps arrive a few frames late, which a station's settle frames cover.
+func _record_timing() -> void:
+	var render_cpu := RenderingServer.get_frame_setup_time_cpu()
+	var gpu := 0.0
+	for entry: Variant in _viewports:
+		if _live(entry):
+			var rid := (entry as Viewport).get_viewport_rid()
+			var cpu_ms := RenderingServer.viewport_get_measured_render_time_cpu(rid)
+			var gpu_ms := RenderingServer.viewport_get_measured_render_time_gpu(rid)
+			# The engine subtracts unsigned timestamps (renderer_viewport.cpp): an end older than its begin (a lost
+			# query) reads as a huge number, which is no measurement.
+			if cpu_ms >= 0.0 and cpu_ms < 10000.0:
+				render_cpu += cpu_ms
+			if gpu_ms >= 0.0 and gpu_ms < 10000.0:
+				gpu += gpu_ms
+	_parts["render_cpu_ms"] = render_cpu
+	_parts["gpu_ms"] = gpu
+	for key: String in TIMING_KEYS:
+		(_timing[key] as Array).append(float(_parts.get(key, 0.0)))
+	_passes = _sample_passes()
+
+
 func _record(frame_ms: float) -> void:
 	_frame_ms.append(frame_ms)
 	_process_ms.append(Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0)
 	_physics_ms.append(Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0)
+	_record_timing()
 	var camera := _camera if _camera != null else get_viewport().get_camera_3d()
 	_positions.append(camera.global_position if camera != null else Vector3.ZERO)
 	_loading.append(_streamers_loading())
@@ -269,6 +473,14 @@ func _process(_delta: float) -> void:
 	var now := Time.get_ticks_usec()
 	var frame_ms := float(now - _last_usec) / 1000.0
 	_last_usec = now
+	_take_parts(now)
+	_step(now, frame_ms)
+	# The probe's own work, and the end of the process step after it, are counted on the next frame.
+	_probe_end_usec = Time.get_ticks_usec()
+	_probe_ms = float(_probe_end_usec - now) / 1000.0
+
+
+func _step(now: int, frame_ms: float) -> void:
 	match _phase:
 		Phase.WAIT_SCENE:
 			if get_tree().current_scene == null:
@@ -297,6 +509,8 @@ func _process(_delta: float) -> void:
 					_place_on_path(0.0)
 				else:
 					_place_at_station(0)
+			# From the warm-up on: the GPU timestamps of a viewport arrive a few frames after measuring is on.
+			_refresh_viewports()
 			_count = 0
 			_phase_start_usec = now
 			_phase = Phase.WARMUP
@@ -321,8 +535,11 @@ func _process(_delta: float) -> void:
 			_count += 1
 			if _count >= _frames:
 				_finish()
-			elif _mode == "fly":
+				return
+			if _mode == "fly":
 				_place_on_path(float(_count) / float(maxi(_frames - 1, 1)))
+			if _count % VIEWPORT_RESCAN_FRAMES == 0:
+				_refresh_viewports()
 		Phase.STATION_SETTLE:
 			_count += 1
 			if _count < STATION_SETTLE_FRAMES:
@@ -333,6 +550,9 @@ func _process(_delta: float) -> void:
 			_station_ms.clear()
 			_station_draws = 0.0
 			_station_prims = 0.0
+			for key: String in TIMING_KEYS:
+				(_station_timing[key] as Array).clear()
+			_station_passes.clear()
 			_last_compiles = _compile_count()
 			_phase = Phase.STATION_SAMPLE
 		Phase.STATION_SAMPLE:
@@ -340,6 +560,10 @@ func _process(_delta: float) -> void:
 			_station_ms.append(frame_ms)
 			_station_draws += RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME)
 			_station_prims += RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_PRIMITIVES_IN_FRAME)
+			for key: String in TIMING_KEYS:
+				(_station_timing[key] as Array).append(float(_parts.get(key, 0.0)))
+			for key: String in _passes:
+				_station_passes[key] = float(_station_passes.get(key, 0.0)) + float(_passes[key])
 			_count += 1
 			if _count >= _station_frames:
 				_phase = Phase.STATION_SHOT
@@ -350,6 +574,7 @@ func _process(_delta: float) -> void:
 
 func _begin_station(now: int) -> void:
 	_place_at_station(_station)
+	_refresh_viewports()
 	_count = 0
 	_phase_start_usec = now
 	_phase = Phase.STATION_SETTLE
@@ -362,6 +587,8 @@ func _end_station() -> void:
 		"frame_ms": _stats(_station_ms),
 		"draw_calls": snappedf(_station_draws / maxf(_station_ms.size(), 1.0), 0.1),
 		"primitives": snappedf(_station_prims / maxf(_station_ms.size(), 1.0), 0.1),
+		"timing": _medians(_station_timing),
+		"passes": _station_pass_averages(maxi(_station_ms.size(), 1)),
 	}
 	if _shots != "" and DisplayServer.get_name() != "headless":
 		await RenderingServer.frame_post_draw
@@ -378,6 +605,39 @@ func _end_station() -> void:
 	else:
 		_last_usec = Time.get_ticks_usec()
 		_begin_station(_last_usec)
+
+
+## The median of every timing part.
+func _medians(timing: Dictionary) -> Dictionary:
+	var out := {}
+	for key: String in TIMING_KEYS:
+		out[key] = _stats(PackedFloat32Array(timing[key] as Array))["p50"]
+	return out
+
+
+func _station_pass_averages(frames: int) -> Dictionary:
+	var out := {}
+	for pass_name: String in PASS_NAMES:
+		var entry := {}
+		for info: String in PASS_INFOS:
+			entry[info] = snappedf(float(_station_passes.get("%s.%s" % [pass_name, info], 0.0)) / float(frames), 0.1)
+		out[pass_name] = entry
+	return out
+
+
+func _run_passes() -> Dictionary:
+	var out := {}
+	for pass_name: String in PASS_NAMES:
+		var entry := {}
+		for info: String in PASS_INFOS:
+			var stats: Variant = _pass_monitors.get("%s.%s" % [pass_name, info])
+			if stats is Dictionary:
+				var d: Dictionary = stats
+				entry[info] = {"avg": snappedf(float(d["sum"]) / float(d["n"]), 0.1), "max": snappedf(float(d["max"]), 0.1)}
+			else:
+				entry[info] = {"avg": 0.0, "max": 0.0}
+		out[pass_name] = entry
+	return out
 
 
 func _vec(value: Vector3) -> Array:
@@ -405,6 +665,16 @@ func _stats(values: PackedFloat32Array) -> Dictionary:
 func _finish() -> void:
 	_phase = Phase.DONE
 	set_process(false)
+	var display := _display_info()
+	var measured := _viewports.size()
+	_stop_measuring()
+	var timing := {"viewports_measured": measured, "subviewports_not_measured": _viewports_not_measured}
+	for key: String in TIMING_KEYS:
+		timing[key] = _stats(PackedFloat32Array(_timing[key] as Array))
+	if _viewports_not_measured > 0:
+		_warnings.append("%d SubViewports update every frame but were not measured (the first %d were): gpu_ms and render_cpu_ms leave them out" % [_viewports_not_measured, MAX_MEASURED_SUBVIEWPORTS])
+	if display["render_thread_separate"]:
+		_warnings.append("rendering runs on its own thread (thread_model separate): the CPU parts of the frame overlap, so they do not add up to the frame time")
 	var frame_stats := _stats(_frame_ms)
 	var p50: float = frame_stats["p50"]
 	# A hitch is a frame the player notices: well above the usual frame, and at least 4 ms longer.
@@ -441,7 +711,7 @@ func _finish() -> void:
 	var scene := get_tree().current_scene
 	var quality := get_node_or_null(^"/root/GOQuality")
 	var report := {
-		"version": 1,
+		"version": 2,
 		"engine": "%d.%d.%d" % [version["major"], version["minor"], version["patch"]],
 		"renderer": _detect_rendering_method(),
 		"adapter": RenderingServer.get_video_adapter_name(),
@@ -454,6 +724,9 @@ func _finish() -> void:
 		"frame_ms": frame_stats,
 		"process_ms": _stats(_process_ms),
 		"physics_ms": _stats(_physics_ms),
+		"timing": timing,
+		"passes": _run_passes(),
+		"display": display,
 		"hitch_threshold_ms": snappedf(threshold, 0.001),
 		"hitch_count": hitch_count,
 		"hitches": hitches,
