@@ -468,7 +468,7 @@ export const TOOLS = [
     name: "optimizer_textures",
     title: "Texture memory report",
     description: "Every texture with its size, import mode and estimated GPU memory, largest first, and the total. Use it to find what fills the VRAM budget.",
-    inputSchema: { type: "object", properties: { project: projectProp, limit: { type: "number", description: "How many textures to list (default 30)." } } },
+    inputSchema: { type: "object", properties: { project: projectProp, limit: { type: "integer", minimum: 1, description: "How many textures to list, a whole number of at least 1 (default 30)." } } },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     handler(a) {
       const project = new Project(a.project ?? ".");

@@ -175,6 +175,49 @@ test("fix inputs out of range (pixels 0 or below, a negative radius, size_limit,
   }
 });
 
+test("textures --limit must be a whole number of at least 1 (-1 no longer drops the smallest texture, 2.5 is not cut to 2)", async () => {
+  const d = demo();
+  try {
+    const all = await cli(["textures", "--json", d.dir]);
+    assert.equal(all.code, 0);
+    const total = JSON.parse(all.out).largest.length;
+    assert.ok(total > 2, "the demo world has several textures");
+    for (const [limit, re] of [
+      ["-1", /^error: --limit must be a whole number of at least 1, got -1\./],
+      ["-3", /^error: --limit must be a whole number of at least 1, got -3\./],
+      ["0", /^error: --limit must be a whole number of at least 1, got 0\./],
+      ["2.5", /^error: --limit must be a whole number, got 2\.5\./],
+    ]) {
+      const r = await cli(["textures", "--limit", limit, "--json", d.dir]);
+      assert.equal(r.code, 2, `--limit ${limit}`);
+      assert.match(r.err, re);
+      assert.equal(r.out, "", `--limit ${limit} prints no report`);
+    }
+    for (const [limit, re] of [
+      [-1, /^--limit must be a whole number of at least 1, got -1\./],
+      [0, /^--limit must be a whole number of at least 1, got 0\./],
+      [2.5, /^--limit must be a whole number, got 2\.5\./],
+    ]) {
+      const m = await tool("optimizer_textures", { project: d.dir, limit });
+      assert.equal(m.result.isError, true, `limit ${limit}`);
+      assert.match(text(m), re);
+    }
+    const props = toolByName.get("optimizer_textures").inputSchema.properties;
+    assert.deepEqual([props.limit.type, props.limit.minimum], ["integer", 1]);
+    // Left out, 1 and 5 work as before.
+    const five = await cli(["textures", "--limit", "5", "--json", d.dir]);
+    assert.equal(five.code, 0);
+    assert.equal(JSON.parse(five.out).largest.length, Math.min(5, total));
+    const one = await cli(["textures", "--limit=1", "--json", d.dir]);
+    assert.equal(one.code, 0);
+    assert.equal(JSON.parse(one.out).largest.length, 1);
+    const ok = await tool("optimizer_textures", { project: d.dir, limit: 2 });
+    assert.notEqual(ok.result.isError, true);
+  } finally {
+    d.cleanup();
+  }
+});
+
 // ---- MCP: 2025-03-26 and its batches ------------------------------------------------------------------------------
 
 /** A server on in-memory streams: send() writes one line and waits for that many reply lines. */
